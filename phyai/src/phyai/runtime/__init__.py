@@ -39,6 +39,8 @@ from phyai.runtime.ipc_buffer import (
     HostShmHandle,
 )
 from phyai.runtime.model_runner import ModelRunner
+from phyai.runtime.noise import NoiseBatch, NoisePlan
+from phyai.runtime.policy_pair import PolicyCommand, PolicyPair
 from phyai.runtime.schedule import Scheduler
 from phyai.runtime.tensor_dump import (
     FilterFn,
@@ -65,6 +67,10 @@ __all__ = [
     "HostShmBuffer",
     "HostShmHandle",
     "ModelRunner",
+    "NoiseBatch",
+    "NoisePlan",
+    "PolicyPair",
+    "PolicyCommand",
     "Scheduler",
     "TensorDumper",
     "load_filter_fn",
