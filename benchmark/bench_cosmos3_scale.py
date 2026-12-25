@@ -1,0 +1,419 @@
+"""Measure Cosmos3 scaling across independently launched, complete replicas.
+
+Run one torchrun job per replica. Model collectives stay within each job.
+A dedicated trusted TCPStore shares only timing signals, manifests and QC
+summaries. Each replica reads a distinct shard on all its ranks in order.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from datetime import timedelta
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+import torch
+import torch.distributed as dist
+
+from phyai.engine import EngineCore
+
+if __package__:
+    from .bench_cosmos3_generation import (
+        check_execution,
+        check_receipt,
+        decoded_shape,
+        generation_args,
+        quality,
+    )
+    from .bench_cosmos3_offline import checkpoint_digest, inputs, commit
+    from .cosmos3_policy.bench_candidates import median_interval
+else:
+    from bench_cosmos3_generation import (
+        check_execution,
+        check_receipt,
+        decoded_shape,
+        generation_args,
+        quality,
+    )
+    from bench_cosmos3_offline import checkpoint_digest, inputs, commit
+    from cosmos3_policy.bench_candidates import median_interval
+
+
+def encode(value):
+    return json.dumps(
+        value, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+
+
+def workload_manifest(args):
+    cases = []
+    layouts = []
+    for path in args.cases:
+        q, _, _, digest = inputs(path)
+        plan = q.noise_plan
+        cases.append(dict(case_id=plan.case_ids[0], sha256=digest))
+        layouts.append(
+            dict(
+                video_shape=list(q.video_shape),
+                fps=q.fps,
+                steps=q.num_inference_steps,
+                guidance_scale=q.guidance_scale,
+                clean_frames=list(q.cond_frame_indexes),
+                versions=[
+                    plan.weights_version,
+                    plan.transform_version,
+                    plan.runtime_version,
+                ],
+                tensors={
+                    k: [list(t.shape), str(t.dtype)]
+                    for k, t in vars(q).items()
+                    if isinstance(t, torch.Tensor)
+                },
+                prompt_lengths=[int(q.text_mask.sum()), int(q.neg_text_mask.sum())],
+            )
+        )
+    if any(x != layouts[0] for x in layouts):
+        raise ValueError(
+            "Scaling requires one fixed shape, prompt length, rate and solver"
+        )
+    spec = dict(
+        layout=layouts[0],
+        count=len(cases),
+        checkpoint_sha256=checkpoint_digest(args.checkpoint),
+        environment_id=args.environment_id,
+        torch=str(torch.__version__),
+        device=args.device,
+        dtype="torch.bfloat16",
+        tp=args.tp,
+        cp=args.cp,
+        cfg=args.cfg,
+        sp=args.sp,
+        eager=args.eager,
+        stream_vae_decode=args.stream_vae_decode,
+        batch_vae_decode=args.batch_vae_decode,
+        precompute_unipc=args.precompute_unipc,
+        warmup=args.warmup,
+        rounds=args.rounds,
+    )
+    return dict(spec=spec, cases=cases)
+
+
+def manifest(args):
+    return dict(**workload_manifest(args), slots=args.slot_ids)
+
+
+def validate(shards, baseline, run_id):
+    spec = shards[0]["spec"]
+    width = spec["tp"] * spec["cp"] * spec["cfg"]
+    slots = set()
+    ids = set()
+    for shard in shards:
+        if shard["spec"] != spec or len(shard["cases"]) != spec["count"]:
+            raise ValueError("Replica model, runtime or workload differs")
+        if len(shard["slots"]) != width:
+            raise ValueError("Provide one placement ID per rank")
+        for slot in shard["slots"]:
+            if not isinstance(slot, str) or not slot.strip() or slot in slots:
+                raise ValueError("Empty or overlapping placement ID")
+            slots.add(slot)
+        for case in shard["cases"]:
+            if case["case_id"] in ids:
+                raise ValueError("Duplicate case across the scaling workload")
+            ids.add(case["case_id"])
+    if len(shards) == 1:
+        if baseline is not None:
+            raise ValueError("A single replica generates the baseline")
+        return
+    if (
+        not baseline
+        or baseline["run_id"] == run_id
+        or len(baseline["shards"]) != 1
+        or baseline["shards"][0]["spec"] != spec
+        or baseline["shards"][0]["cases"] != shards[0]["cases"]
+        or baseline["replica_size"] != width
+        or baseline["total_workers"] != width
+        or not baseline["quality_passed"]
+        or len(baseline["windows"]) != spec["rounds"]
+    ):
+        raise ValueError("Expected a matching single-replica baseline and first shard")
+    for window in baseline["windows"]:
+        if (
+            window["failed"]
+            or window["qualified"] != spec["count"]
+            or not math.isfinite(window["wall_s"])
+            or window["wall_s"] <= 0
+            or window["qualified_per_s"] != spec["count"] / window["wall_s"]
+        ):
+            raise ValueError("Incomplete or invalid baseline window")
+
+
+def summarize(run_id, shards, windows, baseline):
+    validate(shards, baseline, run_id)
+    spec = shards[0]["spec"]
+    width = spec["tp"] * spec["cp"] * spec["cfg"]
+    total = width * len(shards)
+    if len(windows) != spec["rounds"]:
+        raise ValueError("Missing scaling window")
+    ids = {case["case_id"] for shard in shards for case in shard["cases"]}
+    for window in windows:
+        if (
+            not math.isfinite(window["wall_s"])
+            or window["wall_s"] <= 0
+            or len(set(window["failed"])) != len(window["failed"])
+            or not set(window["failed"]).issubset(ids)
+            or window["qualified"] + len(window["failed"])
+            != spec["count"] * len(shards)
+        ):
+            raise ValueError("Incomplete scaling window")
+        window["qualified_per_s"] = window["qualified"] / window["wall_s"]
+        window["worker_seconds"] = total * window["wall_s"]
+    result = dict(
+        run_id=run_id,
+        replica_size=width,
+        total_workers=total,
+        shards=shards,
+        windows=windows,
+        quality_passed=all(not w["failed"] for w in windows),
+    )
+    if baseline:
+        ratios = [
+            w["qualified_per_s"] * b["wall_s"] / (len(shards) * b["qualified"])
+            for w, b in zip(windows, baseline["windows"], strict=True)
+        ]
+        result.update(
+            baseline_run_id=baseline["run_id"],
+            baseline_sha256=hashlib.sha256(encode(baseline)).hexdigest(),
+            paired_efficiencies=ratios,
+            median_efficiency=float(np.median(ratios)),
+            efficiency_ci95=median_interval(ratios),
+        )
+        target = {64: 0.80, 128: 0.75}.get(total) if spec["device"] == "npu" else None
+        result["target_efficiency"] = target
+        result["efficiency_check"] = "diagnostic"
+        if (
+            target is not None
+            and spec["warmup"] >= 20
+            and spec["count"] >= 30
+            and spec["rounds"] >= 3
+        ):
+            low, high = result["efficiency_ci95"]
+            if not result["quality_passed"] or high < target:
+                result["efficiency_check"] = "failed"
+            else:
+                result["efficiency_check"] = "met" if low >= target else "inconclusive"
+    return result
+
+
+class Control:
+    """Coordinate independent replica jobs without touching the model process group."""
+
+    def __init__(self, args, rank):
+        self.width = args.tp * args.cp * args.cfg
+        self.size = args.replicas * self.width
+        self.index = args.replica_id * self.width + rank
+        self.primary = self.index == 0
+        if self.size == 1:
+            self.store = dist.HashStore()
+        else:
+            self.store = dist.TCPStore(
+                args.control_host,
+                args.control_port,
+                None,
+                self.primary,
+                timeout=timedelta(seconds=args.timeout_s),
+                wait_for_workers=False,
+            )
+        self.store.set_timeout(timedelta(seconds=args.timeout_s))
+        if self.store.add(f"member/{self.index}", 1) != 1:
+            raise ValueError("Duplicate replica rank")
+        self.store.set(
+            f"job/{self.index}", encode([args.run_id, self.width, self.size])
+        )
+        if self.primary:
+            expected = encode([args.run_id, self.width, self.size])
+            if any(self.store.get(f"job/{i}") != expected for i in range(self.size)):
+                raise ValueError("Inconsistent run ID or replica topology")
+
+    def register(self, shard, baseline, run_id):
+        blob = encode(shard)
+        self.store.set(f"digest/{self.index}", hashlib.sha256(blob).digest())
+        if self.index % self.width == 0:
+            self.store.set(f"shard/{self.index}", blob)
+        shards = []
+        if self.primary:
+            for root in range(0, self.size, self.width):
+                raw = self.store.get(f"shard/{root}")
+                for i in range(root, root + self.width):
+                    if self.store.get(f"digest/{i}") != hashlib.sha256(raw).digest():
+                        raise ValueError(
+                            "Inconsistent replica inputs across model ranks"
+                        )
+                shards.append(json.loads(raw))
+            validate(shards, baseline, run_id)
+            self.store.set("validated", "1")
+        self.store.wait(["validated"])
+        return shards
+
+    def measure(self, i, fn):
+        self.store.set(f"ready/{i}/{self.index}", "1")
+        if self.primary:
+            self.store.wait([f"ready/{i}/{r}" for r in range(self.size)])
+            start = monotonic()
+            self.store.set(f"go/{i}", "1")
+        self.store.wait([f"go/{i}"])
+        failed = fn()
+        self.store.set(f"done/{i}/{self.index}", encode(failed))
+        if self.primary:
+            self.store.wait([f"done/{i}/{r}" for r in range(self.size)])
+            elapsed = monotonic() - start
+            failures = []
+            for root in range(0, self.size, self.width):
+                failures.extend(json.loads(self.store.get(f"done/{i}/{root}")))
+            return elapsed, failures
+
+    def finish(self):
+        if self.primary:
+            self.store.set("finished", "1")
+        self.store.wait(["finished"])
+        self.store.set(f"ack/{self.index}", "1")
+        if self.primary:
+            self.store.wait([f"ack/{r}" for r in range(self.size)])
+
+
+def replay(core, args, rank, shard, folder):
+    if rank == 0:
+        folder.mkdir()
+    failed = []
+    for i, (path, case) in enumerate(zip(args.cases, shard["cases"], strict=True)):
+        q, receipt, reference, digest = inputs(path)
+        if case["sha256"] != digest:
+            raise ValueError("Case changed after registration")
+        result = core.step(q)
+        actual = result["receipt"]
+        check_receipt(actual, receipt)
+        check_execution(actual, q, args)
+        if rank == 0:
+            shape = decoded_shape(q, core.entry.vae)
+            # Share the host copies between quality checks and persistence.
+            result["video"] = result["video"].cpu()
+            result["latents"] = result["latents"].cpu()
+            (qc,) = quality(result, reference, shape)
+            if qc["passed"]:
+                commit(folder / f"{i}.safetensors", result)
+            else:
+                failed.append(case["case_id"])
+            with (folder / "samples.jsonl").open("ab") as f:
+                f.write(
+                    encode(
+                        dict(
+                            case_id=case["case_id"],
+                            receipt=result["receipt"],
+                            quality=qc,
+                        )
+                    )
+                    + b"\n"
+                )
+        del result
+    torch.get_device_module(core.device).synchronize()
+    return failed
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("checkpoint", type=Path)
+    p.add_argument("output", type=Path)
+    p.add_argument("cases", type=Path, nargs="+")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--environment-id", required=True)
+    p.add_argument("--slot-ids", required=True, nargs="+")
+    p.add_argument("--device", choices=["cpu", "cuda", "npu"], required=True)
+    p.add_argument("--control-host", default="127.0.0.1")
+    p.add_argument("--control-port", type=int, default=29650)
+    p.add_argument("--baseline", type=Path)
+    for k, v in dict(
+        tp=1, cp=1, cfg=1, replicas=1, replica_id=0, warmup=20, rounds=3, timeout_s=1800
+    ).items():
+        p.add_argument("--" + k.replace("_", "-"), type=int, default=v)
+    for k in (
+        "sp",
+        "eager",
+        "stream-vae-decode",
+        "batch-vae-decode",
+        "precompute-unipc",
+    ):
+        p.add_argument("--" + k, action="store_true")
+    args = p.parse_args()
+    rank = int(os.getenv("RANK", "0"))
+    width = args.tp * args.cp * args.cfg
+    if (
+        min(
+            args.tp,
+            args.cp,
+            args.cfg,
+            args.replicas,
+            args.rounds,
+            args.warmup,
+            args.timeout_s,
+        )
+        < 1
+        or not 0 <= args.replica_id < args.replicas
+    ):
+        p.error("Invalid topology, timeout or replay count")
+    if (
+        not args.run_id.strip()
+        or not args.environment_id.strip()
+        or not 1 <= args.control_port <= 65535
+    ):
+        p.error("Expected nonempty IDs and a valid dedicated control port")
+    if (
+        int(os.getenv("WORLD_SIZE", "1")) != width
+        or not 0 <= rank < width
+        or len(args.slot_ids) != width
+    ):
+        p.error("Launch one job with TP * CP * CFG ranks and placement IDs per replica")
+    control = Control(args, rank)
+    baseline = None
+    if control.primary and args.baseline:
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
+    shard = manifest(args)
+    shards = control.register(shard, baseline, args.run_id)
+    folder = args.output / f"replica-{args.replica_id}"
+    if rank == 0:
+        folder.mkdir(parents=True, exist_ok=False)
+    core = EngineCore(generation_args(args))
+    try:
+        for i in range(args.warmup):
+            core.step(inputs(args.cases[i % len(args.cases)])[0])
+        torch.get_device_module(core.device).synchronize()
+        windows = []
+        for i in range(args.rounds):
+            measured = control.measure(
+                i, lambda: replay(core, args, rank, shard, folder / f"window-{i}")
+            )
+            if control.primary:
+                elapsed, failed = measured
+                windows.append(
+                    dict(
+                        wall_s=elapsed,
+                        failed=failed,
+                        qualified=len(shard["cases"]) * args.replicas - len(failed),
+                    )
+                )
+        control.finish()
+        if control.primary:
+            report = summarize(args.run_id, shards, windows, baseline)
+            with (args.output / "report.json").open("xb") as f:
+                f.write(encode(report) + b"\n")
+            if not report["quality_passed"]:
+                raise SystemExit(1)
+    finally:
+        core.close()
+
+
+if __name__ == "__main__":
+    main()
