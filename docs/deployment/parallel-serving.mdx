@@ -5,6 +5,32 @@ description: "Execution layers, replica routing, and deployment modes for single
 
 `Engine` is the one interface for every deployment shape. A single-rank, single-replica engine runs inline in your process. A local multi-GPU deployment keeps the same `step()`, `submit()`, and `close()`; only the executor behind the dispatcher changes.
 
+## Check the Ascend backend
+
+For Cosmos3 rollouts with RLinf, use a matching PhyAI checkout in the worker environment. The `v0.2.0rc1` source pinned by the RLinf installer lacks `Cosmos3ActionRequest.expected_weight_version`, `Cosmos3RolloutResult`, `NoisePlan` and `Engine.accept_policy_pair`.
+
+To use this checkout in a dedicated worker environment, activate it on each host and run these commands from the repository root. The editable install replaces the three listed packages. Keep the checkout accessible to every worker. Prepare the worker dependencies, including compatible Torch and torch_npu builds, separately.
+
+```bash
+uv pip install --python "${VIRTUAL_ENV:?}/bin/python" --no-deps --no-sources \
+  -e ./phyai -e ./phyai-kernel -e ./phyai-utils-tools
+python scripts/check_ascend_install.py
+```
+
+Run the check with the same interpreter and search paths as the worker. It verifies import locations, editable metadata and rollout call signatures. It does not start RLinf.
+
+Run from the repository root with `uv`, Python 3.12, a configured CANN environment and eight available NPUs. The script creates a dedicated virtual environment under `.cache`. Use `bash scripts/test_ascend.sh cpu` for a CPU-only contract check.
+
+```bash
+bash scripts/test_ascend.sh npu
+```
+
+The script prints a fresh report directory. Check the installed versions in `install.json`. Compare `cosmos3-cpu.json` and `cosmos3-npu.json` for the same run ID, model digest and reference digest. A synthetic one-layer Cosmos3 model checks VAE encoding and decoding, causal prompt attention, video generation and joint action prediction. The NPU check also replays the joint graph with two different inputs. Each stage records the tensor operators visible to PyTorch dispatch. The guard rejects visible transfers off the selected device in those stages. Host position preparation and reference comparisons run outside the guard. Vendor-internal transfers require a device trace.
+
+Each NPU worker treats warnings about falling back to CPU as errors. The script also checks the combined output of each NPU command for native fallback messages and saves it beside the JSON report as `<name>.log`. Check the script exit status before using the reports. A command can write its JSON file before the log check fails.
+
+Check `kernels.json` for isolated operator results. On NPU it should select native Ascend RMSNorm, LayerNorm, gated SiLU, RoPE and attention; a fallback to a Torch row means the corresponding `torch_npu` operator was missing or the query fell outside its contract. In `sequence-2.json` and `sequence-8.json`, verify that `verified_ranks` matches the group size and that the backend is `hccl`. See `hccl-2.json` and `hccl-8.json` for paired collective measurements. The CPU run uses Gloo with two processes and cannot establish NPU operator coverage or HCCL bandwidth.
+
 ## Execution layers
 
 ```text
@@ -133,7 +159,41 @@ Each request goes whole to one healthy replica, the one with the fewest requests
 
 Two kinds of failure are told apart by exception type. A request-local failure, such as the plugin rejecting a payload, raises the plugin's own exception on the inline and external executors and leaves the replica healthy; inside managed workers the same failure takes the whole group down, because ranks sharing collectives cannot resume mid-request, so validate requests before you submit them. `phyai.EngineUnavailableError` means the backend can no longer serve: workers died, a hard timeout fired, or the engine was closed. Re-create the engine, or let the layer above take it out of rotation.
 
-`Engine.mode` tells you which backend was chosen. `Engine.submit()` returns a standard `concurrent.futures.Future`; only queued inline requests can be cancelled.
+`Engine.mode` tells you which backend was chosen. `Engine.submit()` returns a standard `concurrent.futures.Future`. With default routing, cancellation works only for queued inline requests.
+
+### Protect requests with deadlines
+
+Enable scheduling on the parent before requests reach the replica workers. For example, reserve replica 0 for online work and leave replica 1 for offline jobs. Choose the budget from the actual control period.
+
+```python
+from time import monotonic
+from phyai import DeploymentConfig, Engine, SchedulingConfig
+
+with Engine(
+    args,
+    deployment=DeploymentConfig.local(replica_count=2, isolate_replicas=True),
+    scheduling=SchedulingConfig(
+        max_pending=128, reserved_deadline_slots=16, deadline_replicas=(0,),
+    ),
+) as engine:
+    due = monotonic() + budget_seconds
+    future = engine.submit(request, priority=1, deadline=due)
+    result = future.result()
+```
+
+With scheduling enabled, a replica taking a request sets `future.dispatch` to a read-only record. It carries the replica ID (`replica_id`), number of requests in this dispatch (`batch_size`) and wait in seconds (`queue_s`), including time spent forming a batch. Requests rejected or cancelled before assignment keep `dispatch=None`. An assignment alone does not imply successful execution.
+
+The deadline is an absolute time on the parent's monotonic clock. In this example, up to 112 offline requests can wait. Only requests with a deadline can use the remaining 16 slots. Omit `deadline_replicas` to share all replicas. With the partition enabled, explicit `replica_id` must match the partition. A failed replica never sends traffic across that boundary.
+
+Each available worker takes the highest priority eligible request, then the earliest deadline. Requests with deadlines skip microbatching. A full queue returns a future with `EngineUnavailableError`. An expired request raises `TimeoutError`. Use `future.cancel()` to drop obsolete results. Already running collectives finish even after cancellation or expiry. The caller owns action submission and checks freshness again before execution.
+
+The built-in executors recheck cancellation and expiry after waiting for the model lock or the worker send lock. A request cancelled before this check skips inference. A merged batch still runs if any row is live. Once dispatch to the first rank begins, all ranks finish the request together. A timeout alone cannot tell you whether the model ran.
+
+Use `benchmark/cosmos3_policy/bench_rtc.py` with the same inputs as `bench_candidates.py` to compare online traffic alone and under load. Set `--period-ms`, `--budget-ms`, `--offline-steps`, `--device` and `--run-id`. Add `--shared` for an unpartitioned run. The report includes rejected and expired requests in the miss rate and measures service latency from scheduled arrival. Robot execution time is outside this measurement.
+
+Each arrival gets a case ID that includes its traffic class, round and position. Both runs use the same online IDs. Check `replica_id` and `queue_ms` to distinguish queueing from client delay. The benchmark withholds the aggregate P99 comparison if a response is missing, invalid or routed to the wrong partition, or if paired online noise fingerprints differ.
+
+For small, independent CPU tensors, try `--inline-cpu-bytes 65536`. To use the same setting in an engine, pass `process_config=WorkerSupervisorConfig(inline_cpu_bytes=65536)` to `DeploymentConfig.local`. Import the config from `phyai.server.worker_supervisor`. The default is zero. Each pipe message has its own byte budget. Eligible contiguous CPU tensors travel by value, so separate views may lose their shared storage. Use the default when aliasing or shared writes matter. Large tensors and accelerator tensors still use the usual transport.
 
 ## Workers and tensor ownership
 
@@ -141,7 +201,15 @@ Workers inherit the parent's device visibility and each pins its own index with 
 
 Results come back as they are. CUDA tensors cross the process boundary as CUDA-IPC views of the worker's memory: zero-copy, still on the worker's GPU, and valid only while the worker group is alive. Call `.cpu()` or `.clone()` before closing the engine if you need to keep them. Requests may carry tensors on any local device; CPU tensors travel through shared memory.
 
-Failure handling is fail-fast. A worker exit, a malformed response, or an expired `WorkerSupervisorConfig.execution_timeout_s` fails the whole group, and later requests raise `EngineUnavailableError`. PhyAI does not retry a request once execution has started and does not restart workers; that belongs to whatever launched the engine, be it systemd, Kubernetes, or an RL framework. The timeout clock starts at submission, so time spent queued counts.
+By default, a worker exit, a malformed response or an expired `WorkerSupervisorConfig.execution_timeout_s` fails the entire local group. The timeout starts when the supervisor receives the request.
+
+## Rebuild one failed replica
+
+Use `DeploymentConfig.local(replica_count=2, isolate_replicas=True)` to give each replica its own supervisor. When a worker fails, all ranks of its replica stop. Healthy replicas can still accept new requests without a replica affinity.
+
+After confirming that replica 1 failed, call `generation = engine.rebuild_replica(1)`. The engine verifies that the old processes exited and reloads the original checkpoint. The replica accepts requests once every rank is ready. The return value counts successful rebuilds of that replica. Keep the checkpoint immutable throughout the deployment. The engine never replays failed work. Check the task record before resubmitting a request.
+
+On Linux, you can start or rebuild a replica from a temporary thread. Workers survive the thread's exit. If the driver dies, the kernel kills the workers when the system permits `PR_SET_PDEATHSIG`. A new driver must reload the checkpoint and reconcile unfinished tasks with the caller's records.
 
 ## Shutdown
 

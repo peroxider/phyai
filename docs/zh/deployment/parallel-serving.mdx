@@ -5,6 +5,32 @@ description: "单卡与本机多卡推理的执行层、并行计划与请求路
 
 不管怎么部署，PhyAI 对外只有 `Engine` 这一个接口。单 rank、单副本的引擎在你的进程里 inline 运行；换成本机多卡，`step()`、`submit()`、`close()` 一个都不变，变的只是 dispatcher 后面的 executor。
 
+## 检查昇腾后端
+
+通过 RLinf 执行 Cosmos3 采样时，先确认工作进程加载了配套的 PhyAI 源码。RLinf 安装脚本锁定的 `v0.2.0rc1` 对应源码缺少 `Cosmos3ActionRequest.expected_weight_version`、`Cosmos3RolloutResult`、`NoisePlan` 和 `Engine.accept_policy_pair`。
+
+若要让工作进程使用当前源码，请在每台主机上激活专用虚拟环境，准备好兼容的 Torch、torch_npu 和其他运行依赖，再从仓库根目录执行以下命令。可编辑安装会替换列出的三个包，所有工作进程都需要持续访问该源码目录。
+
+```bash
+uv pip install --python "${VIRTUAL_ENV:?}/bin/python" --no-deps --no-sources \
+  -e ./phyai -e ./phyai-kernel -e ./phyai-utils-tools
+python scripts/check_ascend_install.py
+```
+
+检查时请使用工作进程的解释器和模块搜索路径。脚本核验导入位置、可编辑安装元数据与采样接口签名，不启动 RLinf。
+
+在仓库根目录执行。先准备好 `uv`、Python 3.12、CANN 环境和八张可用的昇腾卡。脚本会在 `.cache` 下创建独立虚拟环境。仅做 CPU 接口检查时，运行 `bash scripts/test_ascend.sh cpu`。
+
+```bash
+bash scripts/test_ascend.sh npu
+```
+
+脚本会打印本次报告目录。先查看 `install.json` 中的安装版本，再对照 `cosmos3-cpu.json` 和 `cosmos3-npu.json`，确认运行 ID、模型摘要与参考张量摘要一致。单层合成 Cosmos3 模型覆盖 VAE 编解码、提示词因果注意力、视频生成以及动作与视频联合预测。NPU 还会用两组不同输入回放联合计算图。报告按阶段记录 PyTorch 调度层可见的张量算子。检查器会拒绝这些阶段中可见的跨设备传输。位置元数据准备和参考结果对比在检查范围之外，厂商算子内部的传输仍需设备跟踪确认。
+
+每个 NPU 进程都把回退到 CPU 的警告当作错误处理。脚本还会检查每条 NPU 命令的标准输出和错误输出，将合并日志保存在 JSON 报告旁的同名 `.log` 文件中。使用报告前先确认脚本退出状态。日志检查失败时，命令可能已经写出了 JSON 文件。
+
+查看 `kernels.json` 中的独立算子结果。NPU 上应选中昇腾 RMSNorm、LayerNorm、门控 SiLU、RoPE 与注意力；退回 Torch 行说明没有找到对应的 `torch_npu` 算子，或查询超出了该算子的约束。在 `sequence-2.json` 和 `sequence-8.json` 中核对 `verified_ranks` 是否等于进程总数，后端是否为 `hccl`。配对通信测量见 `hccl-2.json` 和 `hccl-8.json`。CPU 路径使用两个 Gloo 进程，不能据此判定 NPU 算子覆盖率或 HCCL 带宽。
+
 ## 执行层级
 
 ```text
@@ -133,7 +159,41 @@ engine = Engine(
 
 两类失败靠异常类型区分。请求级失败，比如插件拒绝某个 payload，在 inline 和 external executor 上按插件自己的异常抛出，副本依然健康；在 managed worker 里同样的失败会带倒整个 group，因为共享集合通信的 rank 无法在请求中途恢复，所以提交前先校验请求。`phyai.EngineUnavailableError` 表示后端已经服务不了了：worker 退出、硬超时触发，或者引擎已关闭。重建引擎，或者让上层把它摘出轮询。
 
-`Engine.mode` 告诉你最终选了哪个后端。`Engine.submit()` 返回标准的 `concurrent.futures.Future`；只有 inline 上还在排队的请求可以取消。
+`Engine.mode` 告诉你最终选了哪个后端。`Engine.submit()` 返回标准的 `concurrent.futures.Future`。使用默认路由时，只有 inline 上还在排队的请求可以取消。
+
+### 为有截止时间的请求预留资源
+
+在父进程开启调度。下面的配置让副本 0 专门处理在线请求，副本 1 处理离线任务。请按实际控制周期设置时间预算。
+
+```python
+from time import monotonic
+from phyai import DeploymentConfig, Engine, SchedulingConfig
+
+with Engine(
+    args,
+    deployment=DeploymentConfig.local(replica_count=2, isolate_replicas=True),
+    scheduling=SchedulingConfig(
+        max_pending=128, reserved_deadline_slots=16, deadline_replicas=(0,),
+    ),
+) as engine:
+    due = monotonic() + budget_seconds
+    future = engine.submit(request, priority=1, deadline=due)
+    result = future.result()
+```
+
+启用调度后，副本取走请求时会写入只读的 `future.dispatch` 记录。其中 `replica_id` 是副本编号，`batch_size` 是本次派发包含的请求数，`queue_s` 是排队秒数，包含等待合批的时间。分配前被拒绝或取消的请求保留 `dispatch=None`。是否执行成功仍以请求结果为准。
+
+截止时间使用父进程单调时钟的绝对秒数。上例最多允许 112 个离线请求排队，预留的 16 个位置只接收带截止时间的请求。省略 `deadline_replicas` 时所有副本共享。启用隔离后，显式指定的 `replica_id` 必须符合分区规则。即使副本故障，调度器也不会跨区转发。
+
+空闲副本优先处理可执行请求中优先级最高的请求，同级时先处理最早到期的请求。带截止时间的请求跳过合批。队列已满时，读取结果会抛出 `EngineUnavailableError`，请求过期时会抛出 `TimeoutError`。调用 `future.cancel()` 可以丢弃不再需要的结果。取消和过期都不会中断正在进行的集合通信。调用方负责提交动作，并在执行前再次检查时效。
+
+内置执行器取得模型锁或进程发送锁后，会再次检查取消状态和截止时间。检查前已取消或过期的单条请求不会进入推理。已合并的批次只要还有有效请求就继续执行。一旦开始向第一个进程发送，各进程就会共同完成请求。仅凭超时无法判断模型是否已经执行。
+
+使用 `benchmark/cosmos3_policy/bench_rtc.py` 对比纯在线和混部的服务时延。输入文件沿用 `bench_candidates.py` 的格式，指定 `--period-ms`、`--budget-ms`、`--offline-steps`、`--device` 和 `--run-id`。加上 `--shared` 可测共享副本。报告从计划到达时间起算，拒绝和超时丢弃均计入未按时完成的请求。机器人实际动作执行时间需另测。
+
+每次请求的用例 ID 都包含流量类别、轮次和到达序号。两组测试使用相同的在线用例 ID。查看 `replica_id` 和 `queue_ms` 可以区分副本排队与客户端延迟。若响应缺失、无效、路由到错误的副本分区，或两组在线用例的噪声摘要不一致，报告将不提供汇总 P99 对比。
+
+小型 CPU 张量彼此独立时，可加上 `--inline-cpu-bytes 65536` 做对照。引擎侧从 `phyai.server.worker_supervisor` 导入 `WorkerSupervisorConfig`，给 `DeploymentConfig.local` 传入 `process_config=WorkerSupervisorConfig(inline_cpu_bytes=65536)`。该参数默认为 0。每条进程消息单独计算字节预算。符合条件的连续 CPU 张量随消息复制，不同视图可能失去共享存储关系。依赖共享写入或视图别名的场景请保留默认配置。大张量和加速卡上的张量仍走原有传输路径。
 
 ## Worker 与 tensor 所有权
 
@@ -141,7 +201,15 @@ worker 原样继承父进程的设备可见性，各自用 `torch.cuda.set_devic
 
 结果原样返回。CUDA tensor 以 CUDA-IPC view 的形式跨进程：零拷贝，仍在 worker 的 GPU 上，只在 worker group 存活期间有效。要留住它们，就在关闭引擎前 `.cpu()` 或 `.clone()`。请求可以带任意本机设备上的 tensor，CPU tensor 走共享内存。
 
-故障处理是 fail-fast。worker 退出、响应格式不对，或 `WorkerSupervisorConfig.execution_timeout_s` 到期，都会让整个 group 失败，之后的请求抛 `EngineUnavailableError`。PhyAI 不重试已经开始执行的请求，也不重启 worker，这归拉起引擎的那一层管，不论它是 systemd、Kubernetes 还是 RL 框架。超时从提交那一刻开始计时，排队的时间也算在内。
+默认情况下，worker 退出、响应格式错误或超过 `WorkerSupervisorConfig.execution_timeout_s` 会使整个本地进程组失败。超时从监督器收到请求时开始计时。
+
+## 单独重建失败副本
+
+使用 `DeploymentConfig.local(replica_count=2, isolate_replicas=True)` 为每个副本分配独立的监督器。一个进程失败时，所属副本的所有秩一起退出。未指定副本的新请求仍可由健康副本处理。
+
+确认副本 1 失败后，调用 `generation = engine.rebuild_replica(1)`。引擎先确认旧进程退出，再从原检查点重载。所有秩就绪后，该副本重新接收请求，返回值是本次重建的序号。部署期间应保持检查点不变。引擎不会重试失败的请求，调用方需根据任务记录判断是否重新提交。
+
+在 Linux 上，可以从临时线程启动或重建副本。线程退出后，工作进程仍可接收请求。如果系统允许设置 `PR_SET_PDEATHSIG`，主进程异常退出时，内核会终止工作进程。新主进程需要重新加载检查点，并根据调用方的记录核对未完成的任务。
 
 ## 关闭
 
