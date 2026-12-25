@@ -204,6 +204,108 @@ The path follows PhyAI's usual <Tooltip headline="Engine + plugin" tip="Engine r
   </Step>
 </Steps>
 
+## Stream decoding and check outputs
+
+Set `stream_vae_decode=True` in `Cosmos3Args` to write each temporal chunk directly into the output video. Each rank gathers spatial tiles for the current chunk only. This increases collective calls, so streaming defaults to off. With `return_latents=True`, `engine.step()` returns a dictionary containing decoded `video` and the pre-decode `latents`.
+
+Spatial tiling can change pixels near tile boundaries even when the latents match. For comparisons across replica sizes, set `batch_vae_decode=True` to keep each clip intact. Ranks decode equal-sized slices of the batch, discard padded clips and restore the original order. With one clip, every rank decodes it locally. Each rank needs enough memory to decode a full frame. Combine this option with `stream_vae_decode=True` to gather one temporal chunk at a time.
+
+Pass `--batch-vae-decode` to the generation, offline or scale benchmark to use this mode. In `bench_cosmos3_generation.py`, add `--max-pixel-error 0` for exact comparison or supply a tolerance in [0, 1]. This reads the reference video outside the timed region. By default the benchmark checks the frame grid, pixel range, duplicate frames and latent error without comparing reference pixel values.
+
+Use `benchmark/bench_cosmos3_generation.py` to compare the two paths. Each case directory needs a `request.json` with a `noise_plan`, input tensors in `input.safetensors`, a reference receipt in `ref.json`, and both `latents` and `video` in `ref.safetensors`. Hold the model, inputs and topology fixed. Run once with defaults and once with `--stream-vae-decode`, using separate output directories. Each rank reports latency including decode, qualified frames per device second and visible collective payload sizes. Check any flagged duplicates manually when a scene is static.
+
+### Compare qualified frame rates including decode
+
+Run the first command on the baseline revision and the second on the revision under test. Set `Q1_REV` and `TEST_REV` to the corresponding code revisions. Use the same host, devices, software environment and parallel settings. The script compares the `--environment-id` labels but cannot verify the physical hardware behind them. To isolate streaming decode, use the same revision twice.
+
+```bash
+python benchmark/bench_cosmos3_goodput.py checkpoint results/q1 cases/item-* \
+  --device npu --environment-id lab-a --run-id q1-01 --revision "$Q1_REV" --eager
+
+python benchmark/bench_cosmos3_goodput.py checkpoint results/stream cases/item-* \
+  --device npu --environment-id lab-a --run-id stream-01 --revision "$TEST_REV" \
+  --eager --stream-vae-decode --baseline results/q1
+```
+
+Each round runs every input once. Use unique video IDs and a single frame rate. Keep the entire baseline directory, including `run.json` and the per-rank reports. Before launching the comparison, the script checks the baseline report digests, inputs, reference files, checkpoint and run settings. Each request contributes the slowest rank's latency. Frames that pass quality checks on every rank count once. Divide the round's qualified frames by total request seconds and device count.
+
+`comparison.json` lists both rates and their relative change by round. On NPUs, warm up with at least 20 requests and measure at least 30 distinct videos per round for three or more rounds. The lower bound of the 95% bootstrap interval for the median gain must reach 15% to pass. An upper bound below 15% fails. An interval spanning the threshold, insufficient samples or a different device type leaves the result pending.
+
+### Replay reference noise
+
+To compare denoisers with the same inputs, set `noise_plan` on `Cosmos3T2VRequest` and pass `initial_video_noise` with shape `[B, latent_channels, T, H, W]` on the latent grid. For audio generation, also supply `initial_sound_noise` with shape `[B, sound_dim, sound_frames]`. Use finite, dense CPU FP32 tensors for every enabled stream. Keep the legacy `noise` field unset.
+
+The receipt records `injected/f32`, a null seed and a SHA-256 digest for each row before the scheduler applies clean frames or converts precision. The scheduler leaves the source tensors untouched. Omit both reference tensors to generate noise from the plan and seed.
+
+For the video-only benchmark, store `initial_video_noise` in `input.safetensors`. The reference receipt in `ref.json` must describe those samples.
+
+## Compare CP1 and CP2 on one host
+
+Choose a new output directory and one request per case. Give each case a unique ID and keep video shape, prompt length and solver settings fixed.
+
+```bash
+python benchmark/bench_cosmos3_cp.py CHECKPOINT OUTPUT CASE_A CASE_B \
+  --device cpu --environment-id cpu-lab --run-id cp-check --max-pixel-error 0
+```
+
+The script starts torchrun jobs in alternating order. Each of three rounds runs both layouts with 20 warmup requests and 30 timed requests each. Both use eager execution and batched VAE decode. CPU uses Gloo for correctness checks. CUDA needs MagiAttention and enough local devices for twice the product of TP and CFG. NPU context parallelism is currently unavailable.
+
+In `comparison.json`, each request uses the slowest rank's latency. The summary reports the median relative change in round means from CP1 to CP2. Positive latency changes indicate slower requests. Positive memory reductions indicate savings. The two memory metrics use the largest increase in allocated bytes across cases and ranks, measured over a whole request and inside individual GEN forwards during a separate replay. Both include temporary buffers and outputs, so neither isolates activation memory. CPU memory fields are null.
+
+## Measure offline video throughput
+
+Use the case format above with one video per directory and a unique case ID per video. Keep the weight, transform and runtime versions fixed. Choose a new output directory with room for three copies of every decoded video and latent per round. Each replica needs enough devices for its TP, CFG and CP groups.
+
+```bash
+python benchmark/bench_cosmos3_offline.py checkpoint cases/item-* \
+  --device npu --replicas 2 --batch 2 --inflight 8 --wait-ms 2 \
+  --precompute-unipc --stream-vae-decode \
+  --warmup 20 --rounds 3 --run-id mixed-01 --output results/mixed-01
+```
+
+Each round rotates the order of three runs. Static assigns requests to replicas in round-robin order. Pooled sends the next request to an available replica. Batched also lets the scheduler combine compatible requests. Keep model options unchanged across the three runs. Repeat with a fixed shape in a separate output directory to check for regressions.
+
+Open `report.json` to compare paired changes in qualified video seconds per worker hour. Each clip contributes its decoded frame count divided by its own frame rate. The timed window covers input reads, waiting, inference, decoding, quality checks, retries and local writes. The cycle metric also counts startup, warmup and shutdown. On CPU the workers are processes.
+
+The `scheduling` section of `report.json` compares pooled and batched scheduling separately against static placement over the full cycle. Mixed lengths need at least a 10% gain. Fixed shapes allow up to a 3% drop. Varying resolution alone qualifies for neither test. Use at least 20 warmup requests per run and 30 videos per round for at least three rounds.
+
+The script pairs rounds and bootstraps a 95% interval for the median gain. The comparison passes if the lower bound meets the threshold and fails if the upper bound falls below it. An interval that crosses the threshold leaves the result pending, as do insufficient samples, unqualified cases and runs on other devices than NPUs. The batched comparison also requires at least one merged batch in every round.
+
+Check each run's `results.json` for batch sizes, failures and latency. The default retry limit is one per failed inference. Quality failures earn no credit. Each accepted file stores the video, latents and receipt together. The run stops if an input changes, a reference receipt differs, or the device type, parallel groups, UniPC precomputation or VAE decode settings disagree with the run configuration.
+
+For a fault test, add `--rebuild-limit 2 --retries 1 --execution-timeout-s 120`. Set the timeout above the expected execution time of the longest batch. It applies to each dispatched batch, including warmup. An unavailable replica during measurement stops new submissions until outstanding requests finish. The driver then tries to rebuild each failed group once before continuing. The limit counts rebuild attempts across the whole window, including failed starts. Rebuilds are disabled by default. A warmup failure stops the run.
+
+The driver checks the checkpoint digest before and after the run and on both sides of each rebuild. Keep the checkpoint immutable. The measured window includes recovery and its digest checks. Inspect `rebuilds` in `results.json` for replica IDs, replacement generations, errors and elapsed time. Add `--max-pixel-error 0` to compare decoded frames exactly and include the reference video in each input digest. These options cover worker failures within a run. A driver restart requires a new output directory.
+
+## Measure replica scaling
+
+Use one launcher job per complete replica. Prepare disjoint shards of equal size with the same frame grid, frame rate, prompt lengths and solver settings. Each directory contains one video case in the format above. Give every rank in a replica the same ordered paths. Use at least 30 cases per shard for a long-video run.
+
+First measure one replica on shard 0. Then start all replicas concurrently with a new run ID. The example uses two two-rank replicas on separate hosts. Set `CONTROL_HOST` to a reachable address on the host of replica 0, rank 0. Reserve a dedicated TCPStore port on a trusted private network, separate from each model rendezvous. The launcher sets device visibility. Pass its global placement labels in rank order to `--slot-ids`. These labels identify allocations for the report and do not select devices. Use the same `--environment-id` for the same hardware and software manifest.
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint baseline cases/shard-0/* --device npu --tp 2 \
+  --run-id single-01 --environment-id stack-01 --slot-ids a0 a1
+
+# Replica 0
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint scaled cases/shard-0/* --device npu --tp 2 \
+  --replicas 2 --replica-id 0 --control-host "$CONTROL_HOST" --control-port 29650 \
+  --run-id scaled-01 --environment-id stack-01 --baseline baseline/report.json \
+  --slot-ids a0 a1
+
+# Replica 1
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint scaled cases/shard-1/* --device npu --tp 2 \
+  --replicas 2 --replica-id 1 --control-host "$CONTROL_HOST" --control-port 29650 \
+  --run-id scaled-01 --environment-id stack-01 --slot-ids b0 b1
+```
+
+Each model process group runs independently. Only timing signals, workload identities and failure summaries cross the control channel. Replica 0 writes `report.json`. Each replica writes samples and receipts under its own output directory. Use fresh directories and retain all shards.
+
+The timer starts when the coordinator releases the ranks after warmup and stops when all ranks finish. It includes input reads, decoding, local quality checks and output writes. The efficiency for R replicas is the aggregate rate of qualified clips divided by R times the single-replica rate. Check `paired_efficiencies`, `efficiency_ci95` and `quality_passed`. CPU runs only test the measurement path.
+
 # End-to-end examples
 
 `examples/cosmos3/run_cosmos3.py` strings these steps together. A plain T2V run:
@@ -353,7 +455,11 @@ if __name__ == "__main__":
     main()
 ```
 
-`engine.step()` hands back a CUDA-IPC view of the tensor on the output rank's GPU; the postprocessor copies it to the CPU, so saving works as before. Cosmos3 accepts `cfg_size` 1 or 2 and any `tp_size` that divides both the attention heads and the KV heads (1, 2, 4, or 8 for Cosmos3-Nano), with dense and attention TP kept equal. Other parallel axes are rejected before a worker starts. Serving replicas and `torchrun` launches are covered in [Parallel serving](/deployment/parallel-serving).
+`engine.step()` hands back a CUDA-IPC view of the tensor on the output rank's GPU; the postprocessor copies it to the CPU, so saving works as before. Cosmos3 accepts `cfg_size` 1 or 2 and any `tp_size` that divides both the attention heads and the KV heads (1, 2, 4, or 8 for Cosmos3-Nano), with dense and attention TP kept equal. Serving replicas and `torchrun` launches are covered in [Parallel serving](/deployment/parallel-serving).
+
+## Context and sequence parallelism
+
+Both generation and policy entries can shard the GEN video sequence. For `attention.cp_size=2`, also set `dense.dp_size=2`. Keep both TP sizes equal. Each CFG branch uses TP × CP ranks. CUDA CP requires MagiAttention. CPU tests use Gloo for numerical checks. Ascend CP is currently disabled. With TP greater than one, you can enable `dense.sequence_parallel=True`. GEN runs eagerly when either form of sharding is active.
 
 # Full example
 

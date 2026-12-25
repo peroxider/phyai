@@ -237,6 +237,142 @@ An integer `domain_id` carries no width, so pass `--raw-action-dim` alongside it
   </Step>
 </Steps>
 
+# Sample four actions from one observation
+
+Start with the single-row `policy` request above. Supply one observation and prompt, with a distinct case ID for each candidate. Candidates share the observation encoding and prompt prefix. Each keeps its own video and action state.
+
+```python
+from dataclasses import replace
+from phyai.runtime import NoisePlan
+
+plan = NoisePlan(
+    case_ids=tuple(f"episode-17/frame-8/{i}" for i in range(4)),
+    weights_version="checkpoint-42",
+    transform_version="processor-v2",
+    runtime_version="build-51",
+)
+batch = replace(request, noise_plan=plan, candidate_count=4)
+result = engine.step(batch)
+actions = result["action"]
+receipt = result["receipt"]
+```
+
+The shape of `actions` is `(4, action_chunk, raw_action_dim)`. Keep the original IDs and seed when reordering or splitting the batch. Replace the example version strings with your own. The receipt copies them into `declared_versions`. The local update counter `weight_version` starts at zero. A `graph_bucket` of `None` indicates eager execution.
+
+UniPC is the default solver. Set `precompute_unipc=True` in `Cosmos3PolicyArgs` to reuse solver coefficients and time embeddings. To encode pixels without decoding video, set `encode_video=True, decode_video=False`. For training replay, call `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`. Its `forward_inputs` contain the joint endpoint and replay noise.
+
+## Replay a one-way condition handoff
+
+Set `enable_prefix_handoff=True` on both single-rank replicas. Use a local engine with two isolated replicas and scheduling enabled. Load identical transformer and VAE components on both. Use a new observation ID for every observation. This experimental path accepts a single policy observation, one prompt branch and a recorded noise plan. Policy commands are unsupported.
+
+```python
+from phyai.models.cosmos3 import Cosmos3PreparePrefix, Cosmos3UsePrefix
+
+source = replace(batch, expected_weight_version=0, guidance_scale=1.0)
+job = Cosmos3PreparePrefix("camera-7/frame-23", source)
+prefix = engine.submit(job, replica_id=0).result()
+continuation = Cosmos3UsePrefix(prefix, job.observation_id, 0, plan)
+out = engine.submit(continuation, replica_id=1).result()
+handoff = out["receipt"]["prefix"]
+```
+
+The producer sends clean latent frames, prompt tensors, KV and rotary tables through the host. The receiver runs all joint video and action steps. It checks the observation ID, local version, declared versions, model digest and sampler settings. The checksum only detects corruption on a trusted link. Loading or updating weights includes a parameter scan. For injected UniPC samples pass both initial noises to `Cosmos3UsePrefix`.
+
+Use the same four-case files as `bench_candidates.py`. Select a legal SP size or supply `--skip-m2` with the reason. For example, on a checkpoint that supports SP 2,
+
+```bash
+python benchmark/cosmos3_policy/bench_prefix.py --device npu --workers 8 \
+  --encoders 2 --sp 2 --checkpoint checkpoint --request request.json \
+  --tensors input.safetensors --run-id nano-01 --output prefix.json
+```
+
+Each window starts fresh workers for each layout and rotates the order. M0 batches four full inputs, M1 shares one observation, M2 adds SP to M1 and M3 reserves fixed replicas for encoding. Cross-request prompt caching is off. RPC timings include queueing and transport. Cycle throughput also includes loading, warmup and shutdown. Prefix size excludes transport framing. Check per-case RMSE, paired throughput intervals and P99 changes. Supply `--budget-ms` to count late observations. This fixed-observation test has no scorer or training loop and cannot authorize a deployment.
+
+## Compare normalized actions with the same noise
+
+For UniPC, supply both `initial_video_noise` and `initial_action_noise` with a `NoisePlan`. Use dense CPU FP32 tensors of shapes `[N, C, T, H, W]` in latent space and `[N, action_chunk, action_dim]` before padding is masked. The scheduler copies each tensor before applying conditioning. The receipt identifies `injected/f32`, reports a null seed and fingerprints each original row. Flow SDE has additional transition streams and rejects these two inputs.
+
+For a batch-one comparison, put shared request fields in `cases/request.json`, with one distinct `noise_plan.case_ids` entry per case. Put the four prompt tensors, both noise tensors and one of `cond_video_pixels` or `cond_video_latents` in `cases/input.safetensors`. Each tensor has N rows in case order.
+
+```bash
+python benchmark/cosmos3_policy/bench_parity.py checkpoint cases report.json \
+  --device npu --run-id nano-01 --precompute-unipc
+```
+
+The default baseline uses PhyAI eager execution with cross-request condition caching and UniPC precomputation disabled. This measures an internal comparison. Use `--workload-only` to export the workload JSON to the output path for a separate native run. Start each round at row zero, cycling through rows during warmup and measurement. Time the synchronized model request from prepared CPU inputs to normalized actions, excluding file reads and action unnormalization.
+
+For a native comparison, add `--native reference`. Save the native normalized `action` tensor of shape `[N, action_chunk, raw_action_dim]` in `reference/action.safetensors`. In `reference/reference.json`, include the exported object as `workload`, the native `run_id` and `revision`, the file SHA-256 as `action_sha256`, and one array of measured milliseconds per round as `ms`. Keep the native device, weights, camera view, conditioning and sampler identical. The report gives per-case and aggregate RMSE and the paired throughput ratio. CPU runs and reduced sample counts do not qualify for NPU acceptance.
+
+For internal comparisons, both variants use the same loaded weights. Each round reverses the timing order and warms both variants from empty caches. Use `--measure-denoise` for separate timing passes. The solver loop includes any prompt encoding performed on its first step. The report also gives the nested prompt time. Throughput samples exclude this instrumentation.
+
+Use `--eager --no-condition-cache --precompute-unipc` to isolate solver precomputation, or `--eager` alone to isolate condition caching. Measure repeated and changing prompts separately. Prompts of equal length on the same media grid can share rotary embeddings. Only identical prompt tokens and masks can reuse the text keys and values. In an application, `Cosmos3PolicyArgs(cache_conditions=False)` limits reuse to the current request.
+
+For a policy conditioned only on frame 0, use `--eager --no-condition-cache --encode-first-frame-only` to measure VAE encoding separately from the other optimizations. Supply a full pixel sequence with more than one latent frame. Wan encodes the first frame independently, so the measured run skips subsequent chunks. The benchmark rejects ineligible cases. In a service, set `Cosmos3PolicyArgs(encode_video=True, encode_first_frame_only=True)` to enable this path for eligible requests. Requests with additional clean frames retain full encoding. The default is off.
+
+## Replay mixed arrivals
+
+Reuse the single-case parity inputs above. In `trace.json`, list every case exactly once in arrival order. Times are milliseconds from the start of dispatch. Equal times form a burst.
+
+```json
+[
+  {"case_id": "obs-7", "at_ms": 0},
+  {"case_id": "obs-3", "at_ms": 0},
+  {"case_id": "obs-4", "at_ms": 12.5}
+]
+```
+
+```bash
+python benchmark/cosmos3_policy/bench_arrivals.py checkpoint cases trace.json results/nano-02 \
+  --device npu --run-id nano-02 --replicas 2 --batch 4 --wait-ms 2 \
+  --max-pending 128 --warmup 20 --rounds 3 --precompute-unipc
+```
+
+Choose a new output directory. Each round rotates static round-robin assignment, pooled scheduling and pooled scheduling with compatible batches. The script keeps the arrival trace and queue capacity fixed. The default serial reference checks internal consistency. To compare against native actions, pass `--native reference` with the parity manifest for the same inputs, warmup and rounds. Set the parity repeat count to the number of cases.
+
+The report counts a sample only when its normalized action RMSE is at most 0.01. It includes input loading, queueing, validation and JSONL writes in elapsed time. The cycle rate includes model startup, warmup and shutdown. Check the per-request JSONL files for rejected requests, actual batch sizes, queue time and action errors. The latency clock starts at the scheduled arrival. No action is sent to a robot.
+
+In `report.json`, `scheduling` compares pooled and batched runs separately against static placement using qualified actions per worker second over the full cycle. The script pairs rounds and estimates a 95% interval for the median gain. The lower bound must reach 20% to pass. An upper bound below 20% fails. An interval spanning the threshold leaves the result pending.
+
+Use native actions on NPUs, at least 20 warmup requests per run and at least 1,000 requests per round for three or more rounds. Results stay pending if all requests arrive at once, the only reference is internal or any action exceeds the error limit. Batched runs need a merged batch in every round. Rejected requests earn no credit and their time still counts.
+
+## Measure receipt overhead
+
+Run `benchmark/cosmos3_policy/bench_candidates.py` with `--receipt-ablation --run-id <id>` and a UniPC request. The benchmark alternates the order of recorded and unrecorded runs and checks that the actions match exactly. Each run uses the first case in the four-case input. The report includes raw service times, throughput regression and P99 change on a single replica.
+
+For this comparison only, `record_receipt=False` keeps the per-case generator and skips fingerprints and receipt construction. The default action-only engine then returns an action tensor. This option disables microbatching for the request. Flow SDE and paired commands always require recording.
+
+# Verify streamed transformer weights
+
+On each local core, call `begin_weight_update()`, then `update_weights(bucket)` for each Diffusers bucket. For a trusted reference load, call `receipt = engine.finish_weight_update(version=42, hash_content=True)`. Save `receipt.manifest` with the checkpoint for that rank. This reads the packed destination parameters back to the host in chunks. The default path skips this copy and returns `manifest=None`.
+
+When restoring on a fresh core, stream the same buckets and call `engine.finish_weight_update(version=42, expected_shard=manifest)`. Use a `Cosmos3ShardManifest` from `phyai.models.cosmos3.weights_cosmos3` for the same version, rank, world size and layout. A mismatch leaves the version unchanged. Rebuild a core with partially written weights before serving again. The coordinator must verify all ranks before publication. The digest covers updated transformer parameters only. Track the VAE and action statistics separately.
+
+If the saved checkpoint already contains the published transformer, pass `restore_shards` at startup to skip resending the buckets. Use the trusted manifests from that publication, ordered by rank within the replica. A single-rank example follows.
+
+```python
+args = Cosmos3PolicyArgs(checkpoint_dir=checkpoint, restore_shards=(manifest,))
+```
+
+Each rank loads the transformer strictly and verifies its packed layout and contents before inference. A mismatch fails startup. After a successful restore, the engine and policy receipts use the restored version. The next automatic update increments it by one. Omitting `restore_shards` keeps the initial version at zero. A restart still requires the coordinator to publish a fresh policy pair when pair checking is enabled.
+
+# Run a published low-level policy
+
+For hierarchical training, build a separate engine with `require_committed_pair=True` on an inline or external local core. Call `accept_policy_pair` on each rank only after the coordinator has verified readiness and published the pair. The version numbers below are examples.
+
+```python
+from phyai.runtime import PolicyCommand, PolicyPair
+
+pair = PolicyPair(revision=7, high_version=3, low_version=0)
+engine.accept_policy_pair(pair)
+command = PolicyCommand(pair, group=0, sequence=12,
+                        trajectory_id="episode-17", subgoal_id="pick")
+single = replace(request, noise_plan=replace(plan, case_ids=plan.case_ids[:1]),
+                 command=command, expected_weight_version=pair.low_version)
+result = engine.step(single)
+```
+
+Submit one trajectory per command. Route each group to one replica and increase its sequence number for every command. Once execution starts, the sequence stays consumed even on timeout. Deduplication state lives in memory. After a restart or environment reset, the coordinator must drain old work and publish a higher `revision`.
+
 # Script examples
 
 Predict an action from a single image:

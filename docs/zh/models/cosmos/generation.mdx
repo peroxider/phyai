@@ -204,6 +204,106 @@ Cosmos3 的生成路径把一句话变成一段视频。打开 sound stream，�
   </Step>
 </Steps>
 
+## 分块解码与结果检查
+
+在 `Cosmos3Args` 中设置 `stream_vae_decode=True`，VAE 会按时间顺序将每个分块写入最终视频。多卡时每次只收集当前分块的空间切片。分块会增加集合通信次数，默认关闭。设置 `return_latents=True` 后，`engine.step()` 返回字典，`video` 是解码结果，`latents` 是解码前的张量。
+
+即使潜变量完全一致，空间切块也可能改变边界附近的像素。跨卡数对比时，可设置 `batch_vae_decode=True`，让各进程按批次分配完整视频。各进程解码等长分片，汇集后去掉补齐的视频并恢复原顺序。只有一条视频时，每个进程都在本地解码整条视频。每张卡都需要容纳整帧解码的显存。配合 `stream_vae_decode=True` 可按时间分块汇集。
+
+生成、离线和规模测试脚本均可传入 `--batch-vae-decode`。在 `bench_cosmos3_generation.py` 中增加 `--max-pixel-error 0` 可逐像素检查完全一致，也可以指定 [0, 1] 范围内的容差。参考视频在计时区间外读取。默认检查帧数和尺寸、像素范围、重复帧及潜变量误差，不比对参考像素值。
+
+使用 `benchmark/bench_cosmos3_generation.py` 比较两条路径。每个用例目录包含带 `noise_plan` 的 `request.json`、输入张量 `input.safetensors`、参考回执 `ref.json` 以及含 `latents` 和 `video` 的 `ref.safetensors`。固定模型、输入和拓扑，分别运行默认配置和 `--stream-vae-decode`，输出到不同目录。报告按进程记录含解码的耗时、合格帧产量和可见通信张量大小。静止画面也可能产生完全相同的帧，请复核报告中标记的重复帧。
+
+### 对照含解码的合格帧率
+
+在单机上运行下面两条命令。先用基线版本保存结果，再切换到待测版本。将 `Q1_REV` 和 `TEST_REV` 设为各自的代码版本。两次运行使用相同的设备、软件环境和并行参数。用 `--environment-id` 标识这套环境，脚本无法核实这个标签对应的物理设备。若只测分块解码，可在同一版本运行两次。
+
+```bash
+python benchmark/bench_cosmos3_goodput.py checkpoint results/q1 cases/item-* \
+  --device npu --environment-id lab-a --run-id q1-01 --revision "$Q1_REV" --eager
+
+python benchmark/bench_cosmos3_goodput.py checkpoint results/stream cases/item-* \
+  --device npu --environment-id lab-a --run-id stream-01 --revision "$TEST_REV" \
+  --eager --stream-vae-decode --baseline results/q1
+```
+
+每轮依次运行所有输入一次。各用例的视频 ID 必须唯一，帧率相同。保留完整的基线目录，包括 `run.json` 和每个秩的报告。脚本启动测量前会核对基线报告摘要、输入、参考文件、权重和运行条件。每条请求用最慢秩的耗时，所有秩通过质检的帧只计一次。每轮合格帧数除以总请求秒数和设备数，得到每卡每秒合格帧数。
+
+`comparison.json` 给出两次运行的逐轮帧率和配对增幅。NPU 上每次至少预热 20 条，每轮至少 30 条不同视频，共测至少 3 轮。增幅中位数的 95% 自助法置信区间下界达到 15% 才通过，上界低于 15% 则失败。跨过门槛、样本不足或使用其他设备时，结论为待验证。
+
+### 回放参考噪声
+
+要用同一份输入对比去噪结果，在 `Cosmos3T2VRequest` 中设置 `noise_plan`，并传入潜变量网格上的 `initial_video_noise`，形状为 `[B, latent_channels, T, H, W]`。生成音频时还须传入形状为 `[B, sound_dim, sound_frames]` 的 `initial_sound_noise`。所有启用的流都要提供数值有限的 CPU FP32 稠密张量，原有的 `noise` 字段留空。
+
+回执将算法记为 `injected/f32`，种子记为 `null`。调度器在覆盖条件帧和转换精度之前逐行计算 SHA-256 摘要，保留原始输入不变。省略两个参考张量时，调度器按噪声计划和种子生成噪声。
+
+纯视频基准从 `input.safetensors` 读取 `initial_video_noise`。请在 `ref.json` 中提供与这些样本对应的参考回执。
+
+## 在单机上比较 CP1 和 CP2
+
+指定一个尚不存在的输出目录。每个用例包含一个请求，使用不同的用例 ID，固定视频尺寸、提示词长度和求解器设置。
+
+```bash
+python benchmark/bench_cosmos3_cp.py CHECKPOINT OUTPUT CASE_A CASE_B \
+  --device cpu --environment-id cpu-lab --run-id cp-check --max-pixel-error 0
+```
+
+脚本自行启动 torchrun，逐轮交替两种布局的启动顺序。默认共三轮，每轮每种布局预热 20 次、计时 30 次。两种布局都使用即时执行和批量 VAE 解码。CPU 使用 Gloo 验证正确性。CUDA 需要 MagiAttention，本机设备数至少为 TP 和 CFG 乘积的两倍。NPU 暂不支持上下文并行。
+
+`comparison.json` 按最慢进程统计每个请求的耗时，先逐轮计算 CP2 相对 CP1 的平均耗时变化率，再取中位数。耗时变化为正表示变慢，显存降幅为正表示节省。脚本分别测量整请求和单次 GEN 前向的已分配显存增量，取所有用例和进程中的最大值。GEN 前向在计时结束后单独重放。两项均包含临时缓冲区和输出，不能直接当作激活显存。CPU 的显存字段留空。
+
+## 测量离线视频吞吐
+
+沿用上面的用例格式。每个目录只放一条视频，所有用例 ID 唯一，权重、变换和运行时版本一致。指定一个新输出目录，每轮要为每条视频预留三份解码结果和潜变量的空间。每个副本都需要足够的设备来运行所选的 TP、CFG 和 CP 分组。
+
+```bash
+python benchmark/bench_cosmos3_offline.py checkpoint cases/item-* \
+  --device npu --replicas 2 --batch 2 --inflight 8 --wait-ms 2 \
+  --precompute-unipc --stream-vae-decode \
+  --warmup 20 --rounds 3 --run-id mixed-01 --output results/mixed-01
+```
+
+每轮轮换三组实验的执行顺序。静态分配按输入顺序轮流指定副本，动态调度由空闲副本取任务，合批组还允许调度器合并兼容请求。三组使用相同的模型优化配置。检查固定形状下的性能回退时，另选输出目录，使用同一形状的用例重跑。
+
+在 `report.json` 中查看每卡时的合格视频秒数及配对变化。每条合格视频的时长按解码帧数除以该条视频的帧率计算。计时覆盖输入读取、排队、推理、解码、质检、重试和本地写盘。全周期指标还包括启动、预热和关闭。CPU 测试以进程时为单位。
+
+`report.json` 的 `scheduling` 分别比较动态调度、合批与静态分配的全周期产量。混合长度要求提升至少 10%，固定形状允许回退最多 3%。只改变分辨率的用例不属于这两类。每组至少预热 20 条，每轮至少 30 条视频，共测至少 3 轮。脚本按轮配对，计算增幅中位数的 95% 自助法置信区间。下界达到门槛才通过，上界低于门槛则失败。区间跨过门槛、样本不足、存在不合格用例或使用非 NPU 设备时，结论为待验证。合批组还要求每轮都实际合并过请求。
+
+各组的 `results.json` 记录实际批大小、失败用例和延迟。推理异常默认重试一次，质检失败的视频不计入产量。每个合格文件同时保存视频、潜变量和回执。若输入发生变化、参考回执不匹配，或实际设备类型、并行分组、UniPC 预计算、VAE 解码设置与本次配置不符，脚本会停止运行。
+
+故障测试可增加 `--rebuild-limit 2 --retries 1 --execution-timeout-s 120`。超时值应大于最长批次的预期执行时间，预热批次也受此限制。测量期间副本不可用时，脚本暂停提交，等已提交的请求结束后，对每个失效副本尝试一次重建，再继续处理任务。每个测量窗口共用重建次数上限，启动失败也计入次数。默认关闭重建。预热失败会停止测试。
+
+脚本在运行前和结束时核对检查点摘要。若启用重建，每次重建前后也会核对。请保持检查点不变。重建和重建前后的摘要检查均计入测量时间。`results.json` 的 `rebuilds` 记录副本编号、重建代次、错误及耗时。增加 `--max-pixel-error 0` 可逐像素比对解码结果，并将参考视频计入输入摘要。这些选项用于单次运行中的工作进程故障。若调度脚本本身退出，重新运行时需要新输出目录。
+
+## 测量副本扩展效率
+
+每个完整副本独立启动。把用例分为互不重复、数量相等的分片，保持帧数、分辨率、帧率、提示词长度和采样配置一致。每个目录按上面的格式放一条视频用例。同一副本的所有进程必须按相同顺序读取相同输入。长视频测量每片至少准备 30 条。
+
+先用分片 0 测单副本基线，再用新的运行 ID 同时启动所有副本。示例在两台主机上各运行一个两进程副本。将 `CONTROL_HOST` 设为副本 0 的 rank 0 所在主机的可达地址。在可信内网为 TCPStore 预留独立端口，避开各副本模型通信端口。由启动器设置设备可见性。按进程排名顺序向 `--slot-ids` 传入全局唯一的资源编号，这些编号只用于核对分配记录。相同的软硬件清单使用同一个 `--environment-id`。
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint baseline cases/shard-0/* --device npu --tp 2 \
+  --run-id single-01 --environment-id stack-01 --slot-ids a0 a1
+
+# Replica 0
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint scaled cases/shard-0/* --device npu --tp 2 \
+  --replicas 2 --replica-id 0 --control-host "$CONTROL_HOST" --control-port 29650 \
+  --run-id scaled-01 --environment-id stack-01 --baseline baseline/report.json \
+  --slot-ids a0 a1
+
+# Replica 1
+torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
+  checkpoint scaled cases/shard-1/* --device npu --tp 2 \
+  --replicas 2 --replica-id 1 --control-host "$CONTROL_HOST" --control-port 29650 \
+  --run-id scaled-01 --environment-id stack-01 --slot-ids b0 b1
+```
+
+各副本独立执行模型通信，控制通道只传计时信号、负载标识和失败摘要。副本 0 写出 `report.json`，各副本将样本和回执写入自己的子目录。使用新输出目录，保留所有分片。
+
+预热后，协调进程从统一放行开始计时，直到所有进程完成。耗时包含读取输入、解码、本地质检和输出写盘。R 个副本的扩展效率等于合格视频总吞吐除以单副本吞吐的 R 倍。查看 `paired_efficiencies`、`efficiency_ci95` 和 `quality_passed`。CPU 运行仅用于检查测量流程。
+
 # 端到端示例
 
 `examples/cosmos3/run_cosmos3.py` 把这些步骤串成了一条命令。最普通的 T2V：
@@ -353,7 +453,11 @@ if __name__ == "__main__":
     main()
 ```
 
-`engine.step()` 交回来的是 output rank 那张卡上张量的 CUDA-IPC view，postprocessor 会把它拷到 CPU，保存和单卡一样。Cosmos3 接受 `cfg_size` 为 1 或 2，`tp_size` 要同时整除 attention head 数和 KV head 数（Cosmos3-Nano 是 1、2、4 或 8），dense 与 attention 的 TP 保持一致。其他并行轴在 worker 启动前就会被拒绝。多副本和 `torchrun` 启动见 [并行服务](/zh/deployment/parallel-serving)。
+`engine.step()` 交回来的是 output rank 那张卡上张量的 CUDA-IPC view，postprocessor 会把它拷到 CPU，保存和单卡一样。Cosmos3 接受 `cfg_size` 为 1 或 2，`tp_size` 要同时整除 attention head 数和 KV head 数（Cosmos3-Nano 是 1、2、4 或 8），dense 与 attention 的 TP 保持一致。多副本和 `torchrun` 启动见 [并行服务](/zh/deployment/parallel-serving)。
+
+## 上下文并行和序列并行
+
+生成和策略入口都支持将 GEN 视频序列分片。设置 `attention.cp_size=2` 时，同时设置 `dense.dp_size=2`。两组 TP 必须相同，每个 CFG 分支使用 TP × CP 个进程。CUDA 上 CP 依赖 MagiAttention，CPU 上可以用 Gloo 检查数值。当前昇腾 CP 尚未启用。TP 大于 1 时可设置 `dense.sequence_parallel=True`。启用 CP 或序列并行后，GEN 走即时执行路径。
 
 # 完整代码
 

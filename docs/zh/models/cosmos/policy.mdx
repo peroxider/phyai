@@ -237,6 +237,142 @@ action 有两个宽度。`action_dim` 是模型内部宽度，默认 `64`；`raw
   </Step>
 </Steps>
 
+# 同一观测采样四个动作候选
+
+沿用上面的单条 `policy` 请求。输入仍是一份观测和一条提示，每个候选用不同的用例 ID。模型共享观测编码和提示前缀，分别更新每条轨迹的视频与动作。
+
+```python
+from dataclasses import replace
+from phyai.runtime import NoisePlan
+
+plan = NoisePlan(
+    case_ids=tuple(f"episode-17/frame-8/{i}" for i in range(4)),
+    weights_version="checkpoint-42",
+    transform_version="processor-v2",
+    runtime_version="build-51",
+)
+batch = replace(request, noise_plan=plan, candidate_count=4)
+result = engine.step(batch)
+actions = result["action"]
+receipt = result["receipt"]
+```
+
+`actions` 的形状为 `(4, action_chunk, raw_action_dim)`。重排或拆批时保留原 ID 和种子。回执中 `declared_versions` 来自调用方，请将示例值换成实际版本。`weight_version` 是本地热更新序号，初始为 0。`graph_bucket` 为 `None` 表示本次未用图执行。
+
+默认使用 UniPC。构建引擎时可在 `Cosmos3PolicyArgs` 中设置 `precompute_unipc=True`，复用求解器系数和时间嵌入。仅需编码像素时可设置 `encode_video=True, decode_video=False`。训练回放使用 `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`，从返回值的 `forward_inputs` 读取联合终态和回放噪声。
+
+## 回放单向条件交接
+
+在两个单卡副本上都设置 `enable_prefix_handoff=True`，使用开启调度的本地引擎，将两个副本放在独立进程中。两端加载相同的 Transformer 和 VAE 组件。每份观测使用独立 ID。实验接口只接收单条策略观测、单分支提示和记录回执的噪声计划，不接收策略命令。
+
+```python
+from phyai.models.cosmos3 import Cosmos3PreparePrefix, Cosmos3UsePrefix
+
+source = replace(batch, expected_weight_version=0, guidance_scale=1.0)
+job = Cosmos3PreparePrefix("camera-7/frame-23", source)
+prefix = engine.submit(job, replica_id=0).result()
+continuation = Cosmos3UsePrefix(prefix, job.observation_id, 0, plan)
+out = engine.submit(continuation, replica_id=1).result()
+handoff = out["receipt"]["prefix"]
+```
+
+编码端通过主机传递干净帧的潜变量、提示张量、KV 和旋转位置编码表。接收端完成动作与视频的全部联合去噪步骤，并核对观测 ID、本地权重版本、声明版本、模型摘要和采样配置。校验和仅用于可信链路上的损坏检测。加载和更新权重时会扫描参数。注入 UniPC 初始噪声时，将两份噪声都传给 `Cosmos3UsePrefix`。
+
+沿用 `bench_candidates.py` 的四候选输入文件。选择模型支持的 SP 规模，无法运行时用 `--skip-m2` 说明原因。以下示例适用于支持两路 SP 的模型。
+
+```bash
+python benchmark/cosmos3_policy/bench_prefix.py --device npu --workers 8 \
+  --encoders 2 --sp 2 --checkpoint checkpoint --request request.json \
+  --tensors input.safetensors --run-id nano-01 --output prefix.json
+```
+
+每轮为各布局重启进程并轮换顺序。M0 将四份完整输入组成一批，M1 共享观测，M2 在 M1 上启用 SP，M3 固定分配编码副本。各组均关闭跨请求提示缓存。每次调用的耗时包含排队和传输，全周期吞吐还计入加载、预热和关闭耗时。前缀字节数不含传输协议开销。查看各窗口的最大单候选动作均方根误差、配对吞吐置信区间和 P99 变化。传入 `--budget-ms` 可统计超时观测数。固定观测回放未接入评分器和训练循环，无法据此决定上线。
+
+## 用同一份噪声对比归一化动作
+
+使用 UniPC 时，可在设置 `NoisePlan` 后同时传入 `initial_video_noise` 和 `initial_action_noise`。两者均为 CPU 上的稠密 FP32 张量。视频噪声采用潜空间形状 `[N, C, T, H, W]`，动作噪声采用尚未屏蔽填充维度的完整形状 `[N, action_chunk, action_dim]`。调度器先复制输入再写入条件。回执标记为 `injected/f32`，种子为空，并记录各原始行的摘要。Flow SDE 还有逐步转移噪声，不接受这两个输入。
+
+做单样本对照时，把公共请求字段写入 `cases/request.json`，为每个用例分配唯一的 `noise_plan.case_ids` 条目。把四个提示词张量、两路噪声和 `cond_video_pixels` 或 `cond_video_latents` 之一存入 `cases/input.safetensors`。每个张量有 N 行，行序与用例一致。
+
+```bash
+python benchmark/cosmos3_policy/bench_parity.py checkpoint cases report.json \
+  --device npu --run-id nano-01 --precompute-unipc
+```
+
+默认基线使用 PhyAI eager，关闭跨请求条件缓存和 UniPC 预计算，只用于内部消融。增加 `--workload-only` 可将负载清单写入输出文件，交给原生实现复测。每轮从第 0 行开始，预热和正式测量连续循环读取。计时从已准备好的 CPU 输入开始，到模型输出归一化动作并完成设备同步为止，排除文件读取和动作反归一化。
+
+原生对照需增加 `--native reference`。把形状为 `[N, action_chunk, raw_action_dim]` 的归一化动作以 `action` 为键存入 `reference/action.safetensors`。在 `reference/reference.json` 中写入导出的 `workload` 对象、原生运行的 `run_id` 和 `revision`、动作文件的 `action_sha256`，以及按轮分组的毫秒样本数组 `ms`。两边需使用相同设备、权重、视角、条件和采样器。报告列出各用例与整体 RMSE、配对吞吐比。CPU 测试和样本不足的结果不计入 NPU 验收。
+
+内部对照只加载一次权重。每轮交换两种配置的计时顺序，并分别清空缓存、重新预热。增加 `--measure-denoise` 可单独测量去噪循环。循环耗时包含首步发生的提示词编码，报告也单列其中的编码时间。端到端吞吐测试不启用这些计时点。
+
+通过 `--eager --no-condition-cache --precompute-unipc` 单测求解器预计算，或仅用 `--eager` 单测条件缓存。重复提示词和变化提示词应分别测量。长度相同且媒体网格一致的提示词可以共享旋转位置编码，只有词元和掩码完全相同时才复用文本注意力的键和值。在应用中，`Cosmos3PolicyArgs(cache_conditions=False)` 可将复用限制在单个请求内。
+
+仅用第 0 帧作为条件时，可通过 `--eager --no-condition-cache --encode-first-frame-only` 单测 VAE 首帧编码优化。输入应为完整像素序列，且对应多个潜帧。Wan 独立编码首帧，测量组可以跳过后续分块。基准脚本会拒绝不符合条件的用例。服务中可设置 `Cosmos3PolicyArgs(encode_video=True, encode_first_frame_only=True)` 启用此路径。需要其他条件帧的请求仍执行完整编码。此选项默认关闭。
+
+## 回放混合到达请求
+
+沿用上面的动作对照输入。在 `trace.json` 中按到达顺序列出所有用例，每个 ID 只出现一次。`at_ms` 是从开始派发到请求到达的毫秒数。同一时间可以到达多条请求。
+
+```json
+[
+  {"case_id": "obs-7", "at_ms": 0},
+  {"case_id": "obs-3", "at_ms": 0},
+  {"case_id": "obs-4", "at_ms": 12.5}
+]
+```
+
+```bash
+python benchmark/cosmos3_policy/bench_arrivals.py checkpoint cases trace.json results/nano-02 \
+  --device npu --run-id nano-02 --replicas 2 --batch 4 --wait-ms 2 \
+  --max-pending 128 --warmup 20 --rounds 3 --precompute-unipc
+```
+
+指定新的输出目录。每轮轮换静态轮询、空闲副本调度和同形状合批三种方式，固定到达时间和队列容量。默认用串行结果检查内部一致性。如需对照原生动作，传入 `--native reference`，使用相同输入、预热次数和轮数的动作对照清单。导出清单时将重复次数设为用例数。
+
+单条归一化动作的均方根误差不超过 0.01 才计入合格样本。计时包含输入加载、排队、校验和 JSONL 写盘，全周期吞吐还计入启动、预热和关闭。每条请求的延迟从计划到达时间算起。可在 JSONL 文件中查看拒绝记录、实际批大小、排队时间和动作误差。脚本不会向机器人发送动作。
+
+查看 `report.json` 的 `scheduling`，分别比较空闲副本调度、合批与静态轮询的全周期合格动作产量。脚本按轮配对，用增幅中位数的 95% 置信区间判定。下界达到 20% 才通过，上界低于 20% 则失败。区间跨过门槛时保留待验证状态。
+
+在 NPU 上使用原生动作对照，每组预热至少 20 条，至少运行 3 轮，每轮至少 1,000 条请求。脚本将所有请求同时到达的轨迹、仅有内部对照的运行以及存在动作误差超限的比较标为待验证。合批组每轮都应有实际合批。拒绝的请求不计入产量，耗时仍计入全周期。
+
+## 测量回执开销
+
+使用 UniPC 请求运行 `benchmark/cosmos3_policy/bench_candidates.py`，加上 `--receipt-ablation --run-id <id>`。脚本取四个用例中的第一个，每轮交换开启和关闭记录的顺序，检查动作张量是否逐值相同。报告包含单副本的耗时原始样本、吞吐回退比例和 P99 变化。
+
+仅在做此对照时设置 `record_receipt=False`。它保留按用例生成噪声的方式，跳过指纹计算和回执构造。默认仅输出动作的引擎此时返回动作张量。关闭记录的请求跳过合批。Flow SDE 和版本对命令始终要求记录回执。
+
+# 校验分桶写入的权重
+
+在每个本地核心上先调用 `begin_weight_update()`，再逐桶调用 `update_weights(bucket)` 写入 Diffusers 权重。首次加载可信参考权重时，调用 `receipt = engine.finish_weight_update(version=42, hash_content=True)`，将各秩的 `receipt.manifest` 随检查点保存。计算摘要需要把本地合并、切分后的目标参数分块读回主机。默认跳过这次拷贝，返回 `manifest=None`。
+
+在新核心上恢复时，写入各桶后调用 `engine.finish_weight_update(version=42, expected_shard=manifest)`。清单类型为 `phyai.models.cosmos3.weights_cosmos3.Cosmos3ShardManifest`，版本、秩号、总进程数、布局和内容都要匹配。校验失败时版本保持不变，已写入部分权重的核心需要重建才能恢复推理。协调端收齐并核验各秩回执后才能发布。摘要只覆盖本次更新的 Transformer 参数，VAE 和动作统计文件需单独记录。
+
+如果检查点已包含发布时的 Transformer 权重，启动时传入 `restore_shards` 即可省去重传权重桶。使用同一次发布保存的可信清单，按副本内的秩号从小到大排列。单进程示例如下。
+
+```python
+args = Cosmos3PolicyArgs(checkpoint_dir=checkpoint, restore_shards=(manifest,))
+```
+
+各进程严格加载 Transformer，校验本地参数打包后的布局和内容。校验不通过时启动失败。恢复成功后，引擎版本和策略回执沿用清单版本，下一次自动更新在此基础上加一。省略 `restore_shards` 时初始版本仍为零。若启用了策略版本对检查，重启后仍须由协调器重新发布版本对。
+
+# 执行已发布的低层策略
+
+协同训练时另建启用 `require_committed_pair=True` 的引擎，使用 inline 或 external 本地核心。协调端确认所有参与方就绪并发布版本对后，各秩才调用 `accept_policy_pair`。下面的版本号仅作示例。
+
+```python
+from phyai.runtime import PolicyCommand, PolicyPair
+
+pair = PolicyPair(revision=7, high_version=3, low_version=0)
+engine.accept_policy_pair(pair)
+command = PolicyCommand(pair, group=0, sequence=12,
+                        trajectory_id="episode-17", subgoal_id="pick")
+single = replace(request, noise_plan=replace(plan, case_ids=plan.case_ids[:1]),
+                 command=command, expected_weight_version=pair.low_version)
+result = engine.step(single)
+```
+
+每个命令对应一条轨迹。组内按递增序号提交，保持同组请求路由到同一副本。超时也会占用已开始执行的序号。去重状态仅在进程内有效。重启或环境重置后，协调端需先排空旧请求并发布更大的 `revision`。
+
 # 脚本示例
 
 从单张图预测 action：
