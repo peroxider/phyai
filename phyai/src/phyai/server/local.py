@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any, Callable, Sequence
 
 from phyai.device import get_device_backend, parse_device
-from phyai.server.executor import ReplicaExecutor, managed_executors
+from phyai.server.executor import (
+    MultiprocessExecutor,
+    ReplicaExecutor,
+    managed_executors,
+)
 from phyai.server.engine_worker import engine_worker_factory
 from phyai.server.deployment import (
     DeploymentPlan,
@@ -50,6 +54,7 @@ def build_local_executors(
     process_config: WorkerSupervisorConfig | None = None,
     output_rank: int = 0,
     core_factory: Callable[..., Any] | None = None,
+    isolate_replicas: bool = False,
 ) -> tuple[ReplicaExecutor, ...]:
     """Build local single-replica executor views without starting workers.
 
@@ -78,11 +83,17 @@ def build_local_executors(
         (NodeResources(0, selected),),
         output_rank=output_rank,
     )
-    supervisor = WorkerSupervisor(
-        plan,
-        engine_worker_factory(engine_args, core_factory=core_factory),
-        config,
-    )
+    factory = engine_worker_factory(engine_args, core_factory=core_factory)
+    if isolate_replicas:
+        return tuple(
+            MultiprocessExecutor.isolated(
+                WorkerSupervisor(plan, factory, config, replica_id=i),
+                replica_id=i,
+                rank_count=replica_world_size,
+            )
+            for i in range(replica_count)
+        )
+    supervisor = WorkerSupervisor(plan, factory, config)
     return managed_executors(
         supervisor,
         replica_count=replica_count,

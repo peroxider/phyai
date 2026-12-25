@@ -5,10 +5,12 @@ from __future__ import annotations
 import atexit
 import ctypes
 import importlib
+import io
 import itertools
 import math
 import os
 import signal
+import sys
 import threading
 import time
 import traceback as traceback_module
@@ -16,12 +18,18 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, wait
 from multiprocessing.process import BaseProcess
+from multiprocessing.reduction import ForkingPickler
 from typing import Any, Mapping, Protocol
 
+import torch
 import torch.multiprocessing as mp
 
 from phyai.server.deployment import DeploymentPlan, WorkerPlacement
-from phyai.server.lifecycle import EngineUnavailableError, LifecycleState
+from phyai.server.lifecycle import (
+    EngineUnavailableError,
+    LifecycleState,
+    check_dispatch,
+)
 from phyai.server.process_protocol import (
     ExecuteRequest,
     ShutdownRequest,
@@ -89,8 +97,12 @@ class WorkerSupervisorConfig:
     shutdown_timeout_s: float = 10.0
     execution_timeout_s: float | None = None
     extra_env: tuple[tuple[str, str], ...] = ()
+    # Per-message copy budget for independent CPU inference tensors.
+    inline_cpu_bytes: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.inline_cpu_bytes) is not int or self.inline_cpu_bytes < 0:
+            raise ValueError("inline_cpu_bytes must be a nonnegative integer")
         if (
             not isinstance(self.node_rank, int)
             or isinstance(self.node_rank, bool)
@@ -208,7 +220,10 @@ def _set_parent_death_signal() -> None:
         if libc.prctl(1, signal.SIGKILL) != 0:
             errno = ctypes.get_errno()
             raise OSError(errno, os.strerror(errno))
-        if os.getppid() == 1:
+        # The driver may be PID 1 in a container. An orphan may instead
+        # have been adopted by a subreaper before prctl took effect.
+        parent = mp.parent_process()
+        if parent is not None and os.getppid() != parent.pid:
             os.kill(os.getpid(), signal.SIGKILL)
     except (AttributeError, OSError):
         return
@@ -248,11 +263,50 @@ def _send_error(
         pass
 
 
+def _restore_cpu_tensor(data: bytearray, dtype: torch.dtype, shape: tuple[int, ...]):
+    return torch.frombuffer(data, dtype=dtype).reshape(shape)
+
+
+def _send_payload(
+    connection: Connection, message: ExecuteRequest | WorkerResult, budget: int
+):
+    """Inline small CPU values without changing global multiprocessing reducers."""
+    if not budget:
+        connection.send(message)
+        return
+    buffer = io.BytesIO()
+    pickler = ForkingPickler(buffer, 5)
+    default_reduce = pickler.dispatch_table[torch.Tensor]
+
+    def reduce_tensor(tensor):
+        nonlocal budget
+        if (
+            tensor.device.type == "cpu"
+            and tensor.layout == torch.strided
+            and not tensor.requires_grad
+            and not tensor.is_quantized
+            and not tensor.is_nested
+            and not tensor.is_conj()
+            and not tensor.is_neg()
+            and tensor.is_contiguous()
+            and 0 < tensor.nbytes <= budget
+        ):
+            budget -= tensor.nbytes
+            data = bytearray(tensor.reshape(-1).view(torch.uint8).numpy())
+            return _restore_cpu_tensor, (data, tensor.dtype, tuple(tensor.shape))
+        return default_reduce(tensor)
+
+    pickler.dispatch_table[torch.Tensor] = reduce_tensor
+    pickler.dump(message)
+    connection.send_bytes(buffer.getbuffer())
+
+
 def _worker_main(
     placement: WorkerPlacement,
     connection: Connection,
     factory_spec: WorkerFactorySpec,
     environment: dict[str, str],
+    inline_cpu_bytes: int = 0,
 ) -> None:
     """Spawn target. Model and runtime modules are imported only by the factory."""
     # The rendezvous/identity environment is applied here, in the child,
@@ -274,6 +328,11 @@ def _worker_main(
             )
         )
         phase = "startup"
+        # Spawned workers render independently. A default tqdm lock allocates
+        # a named semaphore that survives a killed rank until the parent exits.
+        from tqdm.auto import tqdm
+
+        tqdm.set_lock(threading.RLock())
         factory = _resolve_factory(factory_spec.factory)
         runtime = factory(placement, factory_spec.args)
         metadata = dict(runtime.metadata())
@@ -292,12 +351,14 @@ def _worker_main(
                 raise TypeError(f"unknown worker command {type(command).__name__}.")
             request_id = command.request_id
             output = runtime.execute(command.payload)
-            connection.send(
+            _send_payload(
+                connection,
                 WorkerResult(
                     worker_id=placement.worker_id,
                     request_id=request_id,
                     payload=output if placement.is_output_rank else None,
-                )
+                ),
+                inline_cpu_bytes,
             )
             request_id = None
     except BaseException as error:
@@ -327,6 +388,8 @@ class WorkerSupervisor:
         plan: DeploymentPlan,
         factory: WorkerFactorySpec,
         config: WorkerSupervisorConfig | None = None,
+        *,
+        replica_id: int | None = None,
     ) -> None:
         self.plan = plan
         self.factory = factory
@@ -340,6 +403,17 @@ class WorkerSupervisor:
                 "base_port plus replica count exceeds the valid TCP port range."
             )
         self._placements = plan.workers_for_node(self.config.node_rank)
+        self._replica_id = replica_id
+        if replica_id is not None:
+            if type(replica_id) is not int or not 0 <= replica_id < plan.replica_count:
+                raise ValueError("Unknown isolated replica")
+            self._placements = tuple(
+                p for p in self._placements if p.replica_id == replica_id
+            )
+            if len(self._placements) != plan.replica_world_size:
+                raise ValueError(
+                    "Local recovery requires every rank of the replica on this node"
+                )
         if not self._placements:
             raise ValueError(
                 f"parallel plan assigns no workers to node {self.config.node_rank}."
@@ -374,12 +448,27 @@ class WorkerSupervisor:
     def healthy(self) -> tuple[bool, ...]:
         """Whether each replica can accept another request.
 
-        Failure handling is fail-fast: any worker death fails the whole
-        supervisor, so all replicas report the same health.
+        Failure handling is fail-fast within the supervised group. Unowned
+        replicas are never advertised as available through this supervisor.
         """
         with self._state_lock:
             running = self._state == LifecycleState.RUNNING
-        return (running,) * self.replica_count
+        return tuple(
+            running and self._replica_id in (None, i) for i in range(self.replica_count)
+        )
+
+    def replacement(self) -> "WorkerSupervisor":
+        """Fence a failed local group before reusing its devices and rendezvous."""
+        if self._replica_id is None or self.state is not LifecycleState.FAILED:
+            raise EngineUnavailableError("Only failed isolated replicas can be rebuilt")
+        self.close()
+        if not self._shutdown_complete.is_set() or any(
+            h.process.is_alive() for h in self._handles.values()
+        ):
+            raise EngineUnavailableError("Old replica workers have not terminated")
+        return WorkerSupervisor(
+            self.plan, self.factory, self.config, replica_id=self._replica_id
+        )
 
     @property
     def inflight(self) -> tuple[int, ...]:
@@ -427,6 +516,51 @@ class WorkerSupervisor:
         )
         return values
 
+    def _spawn_and_hold(
+        self, started: list[_WorkerHandle], spawned: Future[None]
+    ) -> None:
+        try:
+            self._spawn_workers(started)
+        except BaseException as error:
+            spawned.set_exception(error)
+            return
+        spawned.set_result(None)
+        self._shutdown_complete.wait()
+
+    def _spawn_workers(self, started: list[_WorkerHandle]) -> None:
+        for placement in self._placements:
+            # close() must either see this process or prevent its launch.
+            with self._state_lock:
+                if self._state != LifecycleState.STARTING:
+                    raise EngineUnavailableError("worker startup cancelled")
+                handle = self._spawn_worker(placement)
+                self._handles[placement.worker_id] = handle
+                started.append(handle)
+
+    def _spawn_worker(self, placement: WorkerPlacement) -> _WorkerHandle:
+        parent_connection, child_connection = self._context.Pipe(duplex=True)
+        process = self._context.Process(
+            target=_worker_main,
+            name=f"phyai-worker-{placement.worker_id}",
+            args=(
+                placement,
+                child_connection,
+                self.factory,
+                self._worker_environment(placement),
+                self.config.inline_cpu_bytes,
+            ),
+        )
+        handle = _WorkerHandle(placement, process, parent_connection)
+        try:
+            process.start()
+        except BaseException:
+            child_connection.close()
+            parent_connection.close()
+            raise
+        else:
+            child_connection.close()
+        return handle
+
     def start(self) -> None:
         with self._state_lock:
             if self._state != LifecycleState.CREATED:
@@ -437,34 +571,39 @@ class WorkerSupervisor:
 
         started: list[_WorkerHandle] = []
         try:
-            for placement in self._placements:
-                parent_connection, child_connection = self._context.Pipe(duplex=True)
-                process = self._context.Process(
-                    target=_worker_main,
-                    name=f"phyai-worker-{placement.worker_id}",
-                    args=(
-                        placement,
-                        child_connection,
-                        self.factory,
-                        self._worker_environment(placement),
-                    ),
-                )
-                handle = _WorkerHandle(placement, process, parent_connection)
-                try:
-                    process.start()
-                except BaseException:
-                    child_connection.close()
-                    parent_connection.close()
-                    raise
-                else:
-                    child_connection.close()
-                self._handles[placement.worker_id] = handle
-                started.append(handle)
+            if sys.platform == "linux" and threading.get_native_id() != os.getpid():
+                # PR_SET_PDEATHSIG tracks the spawning thread. A transient
+                # setup or rebuild thread can exit while the driver is alive.
+                spawned: Future[None] = Future()
+                threading.Thread(
+                    target=self._spawn_and_hold,
+                    args=(started, spawned),
+                    name="phyai-worker-owner",
+                    daemon=True,
+                ).start()
+                spawned.result()
+            else:
+                self._spawn_workers(started)
 
             self._wait_until_ready()
+            with self._state_lock:
+                if self._state != LifecycleState.STARTING:
+                    raise EngineUnavailableError("worker startup cancelled")
+                monitor = threading.Thread(
+                    target=self._monitor_loop,
+                    name="phyai-worker-monitor",
+                    daemon=True,
+                )
+                monitor.start()
+                self._monitor_thread = monitor
+                self._state = LifecycleState.RUNNING
+                atexit.register(self.close)
+                self._atexit_registered = True
         except BaseException as error:
             self._shutdown_workers(force=True, handles=started)
             with self._state_lock:
+                if self._state in (LifecycleState.STOPPING, LifecycleState.STOPPED):
+                    raise EngineUnavailableError("worker startup cancelled") from error
                 self._state = LifecycleState.FAILED
                 self._failure = EngineUnavailableError(
                     f"worker process startup failed: {type(error).__name__}: {error}"
@@ -472,18 +611,6 @@ class WorkerSupervisor:
                 failure = self._failure
             # Same type the routing layer sees on every other backend death.
             raise failure from error
-
-        with self._state_lock:
-            self._state = LifecycleState.RUNNING
-        self._monitor_thread = threading.Thread(
-            target=self._monitor_loop,
-            name="phyai-worker-monitor",
-            daemon=True,
-        )
-        self._monitor_thread.start()
-        if not self._atexit_registered:
-            atexit.register(self.close)
-            self._atexit_registered = True
 
     def _wait_until_ready(self) -> None:
         deadline = time.monotonic() + self.config.startup_timeout_s
@@ -577,7 +704,31 @@ class WorkerSupervisor:
         )
 
     def submit(self, replica_id: int, payload: Any) -> Future[Any]:
+        # No cancellation between ranks. Register only after startup and pipe
+        # contention so expired requests cannot enter the execution watchdog.
+        with self._send_lock:
+            replica, request_id, future = self._register_request(replica_id)
+            command = ExecuteRequest(request_id, payload)
+            try:
+                for placement in replica:
+                    _send_payload(
+                        self._handles[placement.worker_id].connection,
+                        command,
+                        self.config.inline_cpu_bytes,
+                    )
+            except Exception as error:
+                failure = RuntimeError(
+                    f"failed to send request {request_id} to replica {replica_id}: "
+                    f"{error}"
+                )
+            else:
+                return future
+        self._mark_failed(failure)
+        return future
+
+    def _register_request(self, replica_id: int):
         with self._state_lock:
+            check_dispatch()
             if self._state != LifecycleState.RUNNING:
                 raise EngineUnavailableError(
                     f"cannot submit to WorkerSupervisor in state {self._state}."
@@ -613,19 +764,7 @@ class WorkerSupervisor:
             )
             self._inflight[replica_id] += 1
 
-        command = ExecuteRequest(request_id, payload)
-        try:
-            with self._send_lock:
-                for placement in replica:
-                    self._handles[placement.worker_id].connection.send(command)
-        except Exception as error:
-            self._mark_failed(
-                RuntimeError(
-                    f"failed to send request {request_id} to replica {replica_id}: "
-                    f"{error}"
-                ),
-            )
-        return future
+        return replica, request_id, future
 
     def execute(
         self, replica_id: int, payload: Any, timeout: float | None = None
@@ -829,6 +968,7 @@ class WorkerSupervisor:
                 self._unregister_atexit()
                 return
             failed = self._state == LifecycleState.FAILED
+            starting = self._state == LifecycleState.STARTING
             if not failed:
                 self._state = LifecycleState.STOPPING
             pending = [item.future for item in self._pending.values()]
@@ -846,7 +986,7 @@ class WorkerSupervisor:
         monitor = self._monitor_thread
         if monitor is not None and monitor is not threading.current_thread():
             monitor.join(timeout=1.0)
-        self._shutdown_workers(force=failed)
+        self._shutdown_workers(force=failed or starting)
         with self._state_lock:
             self._state = (
                 LifecycleState.FAILED

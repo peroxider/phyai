@@ -64,6 +64,7 @@ class DeploymentConfig:
     output_rank: int = 0
     process_config: Any = None
     auto_start: bool = True
+    isolate_replicas: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in ("auto", "local", "external"):
@@ -78,6 +79,10 @@ class DeploymentConfig:
             )
         if not isinstance(self.auto_start, bool):
             raise TypeError("auto_start must be a bool.")
+        if type(self.isolate_replicas) is not bool:
+            raise TypeError("isolate_replicas must be a bool.")
+        if self.isolate_replicas and self.mode != "local":
+            raise ValueError("Replica isolation requires explicit local deployment")
         devices = normalize_device_indices(self.devices, owner="devices")
         object.__setattr__(self, "devices", devices)
         if self.mode == "external" and devices:
@@ -102,6 +107,7 @@ class DeploymentConfig:
         process_config: Any = None,
         output_rank: int = 0,
         auto_start: bool = True,
+        isolate_replicas: bool = False,
     ) -> "DeploymentConfig":
         return cls(
             mode="local",
@@ -110,6 +116,7 @@ class DeploymentConfig:
             output_rank=output_rank,
             process_config=process_config,
             auto_start=auto_start,
+            isolate_replicas=isolate_replicas,
         )
 
     @classmethod
@@ -366,6 +373,7 @@ def build_dispatcher(
             replica_count=deployment.replica_count,
             devices=deployment.devices,
             process_config=deployment.process_config,
+            isolate_replicas=deployment.isolate_replicas,
             output_rank=deployment.output_rank,
             core_factory=core_factory,
         )

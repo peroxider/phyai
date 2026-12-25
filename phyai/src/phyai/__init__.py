@@ -19,6 +19,7 @@ _LAZY: dict[str, str] = {
     "EngineArgs": "phyai.engine",
     "build_engine": "phyai.engine_builder",
     "DeploymentConfig": "phyai.server.deployment",
+    "SchedulingConfig": "phyai.server.scheduling",
     "EngineUnavailableError": "phyai.server.lifecycle",
     "Entry": "phyai.engine",
     "EntryArgs": "phyai.engine",
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from phyai.engine import Engine, EngineArgs, Entry, EntryArgs
     from phyai.engine_builder import build_engine
     from phyai.server.deployment import DeploymentConfig
+    from phyai.server.scheduling import SchedulingConfig
     from phyai.server.lifecycle import EngineUnavailableError
     from phyai.engine_config import (
         BackendConfig,
@@ -83,6 +85,7 @@ __all__ = [
     "EngineArgs",
     "build_engine",
     "DeploymentConfig",
+    "SchedulingConfig",
     "EngineUnavailableError",
     "Entry",
     "EntryArgs",

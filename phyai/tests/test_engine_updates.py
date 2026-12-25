@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import threading
+from time import monotonic
 
 import pytest
 from phyai.engine import EngineCore, _WeightUpdateState
 from phyai.server.lifecycle import EngineUnavailableError
+from phyai.server.executor import InlineExecutor
+from phyai.server.scheduling import RequestScheduler, SchedulingConfig
 
 
 class _Entry:
@@ -83,6 +86,139 @@ def _engine(entry: _Entry) -> EngineCore:
     return engine
 
 
+@pytest.fixture
+def locked_scheduler():
+    class Adapter:
+        def key(self, request):
+            return "batch" if isinstance(request, int) else None
+
+        def merge(self, requests):
+            return requests
+
+        def split(self, result, count):
+            return result
+
+    entry = _Entry()
+    entry.step = lambda request: entry.events.append(request) or request
+    core = _engine(entry)
+    waiting = threading.Event()
+    original = core.step
+
+    def step(request):
+        waiting.set()
+        return original(request)
+
+    core.step = step
+    executor = InlineExecutor(lambda _: core, None)
+    queue = RequestScheduler(
+        [executor], SchedulingConfig(max_batch_size=2, batch_wait_s=1), Adapter()
+    )
+    core.begin_weight_update()
+    try:
+        yield core, queue, waiting
+    finally:
+        core.abort_weight_update()
+        queue.close()
+        executor.close()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_scheduled_work_rechecked_after_weight_lock(locked_scheduler, cancel):
+    core, queue, waiting = locked_scheduler
+    stale = queue.submit("stale", deadline=monotonic() + (10 if cancel else 0.25))
+    assert waiting.wait(1)
+    if cancel:
+        assert stale.cancel()
+    else:
+        with pytest.raises(TimeoutError, match="expired"):
+            stale.result(2)
+    core.finish_weight_update()
+    assert queue.submit("fresh").result(2) == "fresh"
+    assert core.entry.events == ["begin", "finish", "fresh"]
+
+
+@pytest.mark.parametrize("cancel_both", [False, True])
+def test_batch_waiting_for_model_lock_preserves_live_rows(
+    locked_scheduler, cancel_both
+):
+    core, queue, waiting = locked_scheduler
+    first, second = queue.submit(1), queue.submit(2)
+    assert waiting.wait(2)
+    assert first.cancel()
+    if cancel_both:
+        assert second.cancel()
+    core.abort_weight_update()
+    if not cancel_both:
+        assert second.result(1) == 2
+    assert queue.submit("fresh").result(1) == "fresh"
+    expected = [] if cancel_both else [[1, 2]]
+    assert core.entry.events == ["begin", "abort", *expected, "fresh"]
+
+
+def test_pair_publication_requires_idle_core():
+    from phyai.runtime import PolicyPair
+
+    entry = _Entry()
+    engine = _engine(entry)
+    pair = PolicyPair(0, 0, 0)
+    with pytest.raises(NotImplementedError):
+        engine.accept_policy_pair(pair)
+    seen = []
+    entry.accept_policy_pair = seen.append
+    engine.begin_weight_update()
+    with pytest.raises(EngineUnavailableError):
+        engine.accept_policy_pair(pair)
+    engine.abort_weight_update()
+    engine.accept_policy_pair(pair)
+    assert seen == [pair]
+    engine.close()
+    with pytest.raises(EngineUnavailableError):
+        engine.accept_policy_pair(pair)
+
+
+def test_validation_cannot_be_ignored_by_legacy_entry():
+    entry = _Entry()
+    engine = _engine(entry)
+    engine.begin_weight_update()
+    engine.update_weights({})
+    with pytest.raises(TypeError, match="versioned weight validation"):
+        engine.finish_weight_update(expected_shard=object())
+    assert entry.events == ["begin", ("update", {}), "abort"]
+    assert engine.version == 0
+    assert not engine._model_lock.locked()
+
+
+def test_versioned_entry_validates_before_commit():
+    entry = _Entry()
+    engine = _engine(entry)
+
+    def finish(version, *, expected_shard):
+        assert engine.version == 0
+        return version, expected_shard
+
+    entry.finish_versioned_weight_update = finish
+    engine.begin_weight_update()
+    engine.update_weights({})
+    assert engine.finish_weight_update(9, expected_shard="local") == (9, "local")
+    assert engine.version == 9
+
+
+@pytest.mark.parametrize("version", [True, 1.5, "2"])
+def test_versioned_entry_rejects_lossy_version_conversion(version):
+    entry = _Entry()
+    entry.finish_versioned_weight_update = lambda version: pytest.fail(
+        "premature commit"
+    )
+    engine = _engine(entry)
+    engine.begin_weight_update()
+    engine.update_weights({})
+    with pytest.raises(TypeError, match="integer version"):
+        engine.finish_weight_update(version=version)
+    assert engine.version == 0
+    assert entry.events[-1] == "abort"
+    assert engine._weight_update_state is _WeightUpdateState.POISONED
+
+
 def test_version_commits_only_after_successful_update():
     engine = _engine(_Entry())
 
@@ -145,6 +281,38 @@ def test_failed_update_poison_engine_after_abort():
     assert engine.version == 0
     with pytest.raises(RuntimeError, match="partially applied"):
         engine.step(1)
+
+
+def test_failed_bucket_cannot_commit_even_if_caller_forgets_abort():
+    entry = _Entry(fail_update=True)
+    engine = _engine(entry)
+    engine.begin_weight_update()
+    with pytest.raises(RuntimeError, match="partial update failed"):
+        engine.update_weights({"weight": 1})
+    with pytest.raises(RuntimeError, match="No weight update"):
+        engine.finish_weight_update(version=9)
+    assert entry.events[-1] == "abort"
+    assert not engine._model_lock.locked()
+    assert engine.version == 0
+    with pytest.raises(RuntimeError, match="partially applied"):
+        engine.rollout_step(None)
+
+
+def test_versioned_entry_acknowledges_under_model_lock():
+    entry = _Entry()
+    engine = _engine(entry)
+
+    def finish(version):
+        assert engine._model_lock.locked()
+        assert engine.version < version
+        return {"version": version}
+
+    entry.finish_versioned_weight_update = finish
+    for requested, expected in [(4, 4), (None, 5)]:
+        engine.begin_weight_update()
+        engine.update_weights({"weight": 1})
+        assert engine.finish_weight_update(requested) == {"version": expected}
+        assert engine.version == expected
 
 
 def test_abort_failure_still_poison_engine_and_release_session():

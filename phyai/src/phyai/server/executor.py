@@ -53,6 +53,9 @@ class ReplicaExecutor(abc.ABC):
     @abc.abstractmethod
     def close(self) -> None: ...
 
+    def rebuild(self) -> int:
+        raise EngineUnavailableError("Executor does not own an isolated replica")
+
 
 @dataclass(slots=True)
 class _InlineWork(Generic[ResultT]):
@@ -299,6 +302,16 @@ class MultiprocessExecutor(ReplicaExecutor):
 
     mode = "multiprocess"
 
+    @classmethod
+    def isolated(
+        cls, manager, *, replica_id: int, rank_count: int
+    ) -> "MultiprocessExecutor":
+        executor = cls(
+            _SharedManager(manager, 1), replica_id=replica_id, rank_count=rank_count
+        )
+        executor._isolated = True
+        return executor
+
     def __init__(
         self,
         shared: _SharedManager,
@@ -307,6 +320,9 @@ class MultiprocessExecutor(ReplicaExecutor):
         rank_count: int,
     ) -> None:
         self._shared = shared
+        self._isolated = False
+        self._lifecycle_lock = threading.Lock()
+        self._generation = 0
         self.replica_id = replica_id
         self.rank_count = rank_count
         self._closed = False
@@ -328,8 +344,9 @@ class MultiprocessExecutor(ReplicaExecutor):
             return failed
         try:
             # Lazy startup on the first request keeps auto_start=False cheap.
-            self.start()
-            return self._shared.manager.submit(self.replica_id, request)
+            shared = self._shared
+            shared.start()
+            return shared.manager.submit(self.replica_id, request)
         except BaseException as error:
             failed = Future()
             failed.set_exception(error)
@@ -357,11 +374,35 @@ class MultiprocessExecutor(ReplicaExecutor):
             return 0
         return per_replica[self.replica_id]
 
+    def rebuild(self) -> int:
+        """Publish fresh workers only after all ranks are ready. Never replay work."""
+        with self._lifecycle_lock:
+            if self._closed or not self._isolated:
+                raise EngineUnavailableError(
+                    "Rebuild requires an open isolated replica"
+                )
+            replacement = getattr(self._shared.manager, "replacement", None)
+            if replacement is None:
+                raise EngineUnavailableError("Supervisor cannot rebuild a replica")
+            candidate = _SharedManager(replacement(), 1)
+            try:
+                candidate.start()
+            except BaseException:
+                # Retain failed startup state so the next attempt fences its workers.
+                self._shared = candidate
+                candidate.release()
+                raise
+            self._shared = candidate
+            self._generation += 1
+            return self._generation
+
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._shared.release()
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            shared = self._shared
+        shared.release()
 
 
 def managed_executors(

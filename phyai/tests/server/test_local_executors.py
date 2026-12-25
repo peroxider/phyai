@@ -21,7 +21,7 @@ from phyai.engine_config import (
     RuntimeConfig,
 )
 from phyai.server.executor import MultiprocessExecutor, managed_executors
-from phyai.server.deployment import DeploymentPlan, NodeResources
+from phyai.server.deployment import DeploymentConfig, DeploymentPlan, NodeResources
 from phyai.server.engine_worker import EngineWorkerConfig, EngineWorkerRuntime
 from phyai.server.lifecycle import EngineUnavailableError, LifecycleState
 from phyai.models.pi05.main_pi05 import PI05Args
@@ -47,6 +47,30 @@ def _args(parallel: ParallelConfig | None = None) -> EngineArgs:
             runtime=RuntimeConfig(use_cuda_graph=False),
         ),
     )
+
+
+def test_isolation_is_explicit_and_local():
+    with pytest.raises(ValueError):
+        DeploymentConfig(mode="external", isolate_replicas=True)
+    with pytest.raises(TypeError):
+        DeploymentConfig.local(isolate_replicas=1)
+    deployment = DeploymentConfig.local(replica_count=2, isolate_replicas=True)
+    executors = build_local_executors(
+        _args(),
+        replica_count=deployment.replica_count,
+        isolate_replicas=deployment.isolate_replicas,
+    )
+    try:
+        assert executors[0]._shared.manager is not executors[1]._shared.manager
+        for index, executor in enumerate(executors):
+            assert [p.replica_id for p in executor._shared.manager._placements] == [
+                index
+            ]
+            with pytest.raises(EngineUnavailableError):
+                executor.rebuild()
+    finally:
+        for executor in executors:
+            executor.close()
 
 
 def test_local_builder_separates_replicas_from_model_axes():

@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import os
+import signal
 import socket
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from time import monotonic
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -17,7 +22,10 @@ from phyai.engine_config import (
     MoeParallelConfig,
 )
 
-from phyai.server.executor import EngineUnavailableError
+from phyai.server.executor import EngineUnavailableError, MultiprocessExecutor
+from phyai.server import worker_supervisor
+from phyai.server.dispatcher import RequestDispatcher
+from phyai.server.scheduling import RequestScheduler, SchedulingConfig
 from phyai.server.deployment import DeploymentPlan, NodeResources
 from phyai.server.worker_supervisor import (
     LifecycleState,
@@ -43,6 +51,169 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
+def test_offline_interruption_accounts_for_every_submission(monkeypatch):
+    plan = DeploymentPlan.build(_parallel(), 2, (NodeResources(0, (0, 1)),))
+    calls = []
+    original = WorkerSupervisor.submit
+
+    def trace(self, replica_id, payload):
+        calls.append(payload["case"])
+        return original(self, replica_id, payload)
+
+    monkeypatch.setattr(WorkerSupervisor, "submit", trace)
+    executors = [
+        MultiprocessExecutor.isolated(
+            WorkerSupervisor(plan, WorkerFactorySpec(_FACTORY, {}), replica_id=i),
+            replica_id=i,
+            rank_count=1,
+        )
+        for i in range(2)
+    ]
+    dispatcher = RequestDispatcher(executors)
+    try:
+        dispatcher.setup()
+        scheduler = RequestScheduler(
+            executors, SchedulingConfig(max_pending=1000), None
+        )
+        try:
+            failed = scheduler.submit({"case": 0, "exit_worker": 0}, replica_id=0)
+            pending = [scheduler.submit({"case": i}) for i in range(1, 1000)]
+            with pytest.raises(EngineUnavailableError):
+                failed.result(timeout=20)
+            results = [
+                future.result(timeout=20)["payload"]["case"] for future in pending
+            ]
+            assert results == list(range(1, 1000))
+            assert sorted(calls) == list(range(1000))
+        finally:
+            scheduler.close()
+    finally:
+        dispatcher.close()
+
+
+@pytest.mark.parametrize("fault", [{"exit_worker": 3}, {"sleep_by_worker": {3: 10}}])
+def test_rebuild_fences_failed_replica_and_preserves_peer(fault):
+    plan = DeploymentPlan.build(
+        _parallel(tensor_size=2), 2, (NodeResources(0, (0, 1, 2, 3)),)
+    )
+    config = WorkerSupervisorConfig(
+        startup_timeout_s=30, shutdown_timeout_s=2, execution_timeout_s=1
+    )
+    managers = [
+        WorkerSupervisor(plan, WorkerFactorySpec(_FACTORY, {}), config, replica_id=i)
+        for i in range(2)
+    ]
+    first, second = [
+        MultiprocessExecutor.isolated(m, replica_id=i, rank_count=2)
+        for i, m in enumerate(managers)
+    ]
+    dispatcher = RequestDispatcher((first, second))
+    try:
+        dispatcher.setup()
+        assert managers[0].healthy == (True, False)
+        assert managers[1].healthy == (False, True)
+        with pytest.raises(EngineUnavailableError):
+            second.rebuild()
+        before = second.step("before")
+        pending = second.submit(fault)
+        with pytest.raises(EngineUnavailableError):
+            pending.result(timeout=10)
+        assert first.healthy and not second.healthy
+        assert dispatcher.step("still serving")["worker_id"] == 0
+        assert second.rebuild() == 1
+        assert all(not h.process.is_alive() for h in managers[1]._handles.values())
+        assert second.step("before") == before
+        assert pending.exception() is not None
+        assert first.healthy and second.healthy
+    finally:
+        dispatcher.close()
+    with pytest.raises(EngineUnavailableError):
+        second.rebuild()
+
+
+def test_scheduled_cancellation_before_and_during_rank_fanout(monkeypatch):
+    from phyai.server import worker_supervisor as supervisor
+
+    plan = DeploymentPlan.build(
+        _parallel(tensor_size=2), 1, (NodeResources(0, (0, 1)),)
+    )
+    manager = WorkerSupervisor(
+        plan,
+        WorkerFactorySpec(_GLOO_FACTORY, {}),
+        WorkerSupervisorConfig(
+            base_port=_free_port(),
+            startup_timeout_s=45,
+            shutdown_timeout_s=2,
+            execution_timeout_s=10,
+        ),
+        replica_id=0,
+    )
+    executor = MultiprocessExecutor.isolated(manager, replica_id=0, rank_count=2)
+    entered, sent, resume = threading.Event(), threading.Event(), threading.Event()
+    submit, send = manager.submit, supervisor._send_payload
+    calls = []
+
+    def trace_submit(replica, payload):
+        entered.set()
+        return submit(replica, payload)
+
+    def trace_send(pipe, command, budget):
+        send(pipe, command, budget)
+        calls.append(command.payload)
+        if len(calls) == 1:
+            sent.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(manager, "submit", trace_submit)
+    monkeypatch.setattr(supervisor, "_send_payload", trace_send)
+    queue = RequestScheduler([executor], SchedulingConfig(), None)
+    try:
+        executor.start()
+        with manager._send_lock:
+            expired = queue.submit(1, deadline=monotonic() + 0.25)
+            assert entered.wait(2)
+            with pytest.raises(TimeoutError, match="expired"):
+                expired.result(2)
+            assert manager.inflight == (0,)
+        partial = queue.submit(2)
+        assert sent.wait(3)
+        assert partial.cancel()
+        resume.set()
+        assert queue.submit(3).result(10)["sum"] == 7
+        assert calls == [2, 2, 3, 3]
+        assert executor.healthy and manager.inflight == (0,)
+    finally:
+        resume.set()
+        queue.close()
+        executor.close()
+
+
+def test_isolated_gloo_replica_recreates_collectives():
+    plan = DeploymentPlan.build(
+        _parallel(tensor_size=2), 1, (NodeResources(0, (0, 1)),)
+    )
+    manager = WorkerSupervisor(
+        plan,
+        WorkerFactorySpec(_GLOO_FACTORY, {}),
+        WorkerSupervisorConfig(
+            base_port=_free_port(), startup_timeout_s=45, shutdown_timeout_s=2
+        ),
+        replica_id=0,
+    )
+    executor = MultiprocessExecutor.isolated(manager, replica_id=0, rank_count=2)
+    try:
+        before = executor.step(3)
+        assert before["sum"] == 7
+        manager._handles[1].process.terminate()
+        with pytest.raises(EngineUnavailableError):
+            executor.submit(4).result(timeout=15)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(executor.rebuild).result(timeout=60) == 1
+        assert executor.step(3) == before
+    finally:
+        executor.close()
+
+
 def _parallel(*, cfg_size: int = 1, tensor_size: int = 1) -> ParallelConfig:
     return ParallelConfig(
         outer=OuterParallelConfig(cfg_size=cfg_size),
@@ -56,6 +227,7 @@ def _supervisor(
     tensor_size: int = 1,
     factory_args=None,
     execution_timeout_s: float | None = None,
+    inline_cpu_bytes: int = 0,
 ) -> WorkerSupervisor:
     sizes = _parallel(tensor_size=tensor_size)
     world = sizes.infer_replica_world_size()
@@ -70,8 +242,72 @@ def _supervisor(
             startup_timeout_s=30,
             shutdown_timeout_s=2,
             execution_timeout_s=execution_timeout_s,
+            inline_cpu_bytes=inline_cpu_bytes,
         ),
     )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux parent death signal")
+@pytest.mark.parametrize("expected,actual", [(1, 1), (42, 1), (42, 7)])
+def test_parent_death_during_spawn(monkeypatch, expected, actual):
+    calls = []
+    libc = SimpleNamespace(prctl=lambda op, sig: calls.append((op, sig)) or 0)
+    monkeypatch.setattr(worker_supervisor.ctypes, "CDLL", lambda *a, **kw: libc)
+    monkeypatch.setattr(
+        worker_supervisor.mp, "parent_process", lambda: SimpleNamespace(pid=expected)
+    )
+    monkeypatch.setattr(
+        worker_supervisor,
+        "os",
+        SimpleNamespace(
+            name="posix",
+            getppid=lambda: actual,
+            getpid=lambda: 99,
+            kill=lambda pid, sig: calls.append((pid, sig)),
+        ),
+    )
+    worker_supervisor._set_parent_death_signal()
+    assert calls == [(1, signal.SIGKILL)] + (
+        [(99, signal.SIGKILL)] if expected != actual else []
+    )
+
+
+def test_close_during_startup_prevents_publication(monkeypatch):
+    supervisor = _supervisor()
+    ready = threading.Event()
+    resume = threading.Event()
+    wait_until_ready = supervisor._wait_until_ready
+
+    def pause_before_publication():
+        wait_until_ready()
+        ready.set()
+        assert resume.wait(10)
+
+    monkeypatch.setattr(supervisor, "_wait_until_ready", pause_before_publication)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        startup = pool.submit(supervisor.start)
+        try:
+            assert ready.wait(40)
+            supervisor.close()
+        finally:
+            resume.set()
+        with pytest.raises(EngineUnavailableError, match="cancelled"):
+            startup.result(timeout=5)
+    assert supervisor.state == LifecycleState.STOPPED
+    assert all(not h.process.is_alive() for h in supervisor._handles.values())
+
+
+def test_worker_outlives_temporary_startup_thread():
+    supervisor = _supervisor()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(supervisor.start).result(timeout=40)
+        assert (
+            supervisor.execute(0, "after startup", timeout=5)["payload"]
+            == "after startup"
+        )
+    finally:
+        supervisor.close()
 
 
 def test_spawned_workers_inherit_visibility_and_bind_by_index():
@@ -158,6 +394,35 @@ def test_cpu_tensor_payload_round_trips_through_spawned_worker():
         assert payload.is_shared()
     finally:
         supervisor.close()
+
+
+def test_inline_cpu_budget_applies_per_message_in_both_directions():
+    supervisor = _supervisor(inline_cpu_bytes=16)
+    try:
+        supervisor.start()
+        for _ in range(2):
+            a = torch.arange(4, dtype=torch.bfloat16)
+            b = torch.tensor(7, dtype=torch.int64)
+            c = torch.ones(1)
+            result = supervisor.execute(0, [a, b, c, a])["payload"]
+            for actual, source in zip(result, [a, b, c, a], strict=True):
+                assert torch.equal(actual, source) and actual.dtype == source.dtype
+            assert result[0] is result[3]
+            assert not any(t.is_shared() for t in (a, b, result[0], result[1]))
+            assert c.is_shared() and result[2].is_shared()
+            result[0].zero_()
+            assert a.sum() == 6
+        strided = torch.ones(2, 2).t()
+        returned = supervisor.execute(0, strided)["payload"]
+        assert returned.stride() == strided.stride() and strided.is_shared()
+    finally:
+        supervisor.close()
+
+
+@pytest.mark.parametrize("limit", [-1, True, 1.5])
+def test_invalid_inline_tensor_budget(limit):
+    with pytest.raises(ValueError, match="inline_cpu_bytes"):
+        WorkerSupervisorConfig(inline_cpu_bytes=limit)
 
 
 def test_spawned_model_parallel_group_completes_real_gloo_collective():

@@ -36,12 +36,14 @@ from phyai.engine_config import EngineConfig, ParallelConfig, init_engine_config
 from phyai.parallel.config import DOMAINS, MODEL_DOMAINS
 from phyai.parallel.layout import build_rank_layout
 from phyai.server.deployment import DeploymentConfig, build_dispatcher
-from phyai.server.lifecycle import EngineUnavailableError
+from phyai.server.lifecycle import EngineUnavailableError, check_dispatch
+from phyai.server.scheduling import BatchAdapter, RequestScheduler, SchedulingConfig
 from phyai.parallel.dist import init_dist
 from phyai.utils.logging import configure_logging
 from phyai.utils.env_setup import init_env, set_ulimit, init_process_debug
 from phyai.kernel.bootstrap import reset_kernel_selector, initialize_kernel_system
 from phyai.utils.torch_setup import init_seed, disable_grad, init_threads
+from phyai.runtime.policy_pair import PolicyPair
 from phyai.runtime.tensor_dump import (
     TensorDumper,
     load_filter_fn,
@@ -114,12 +116,18 @@ class EntryArgs:
 class Entry(abc.ABC):
     """Interface for a model plugin's setup, inference, and cleanup."""
 
+    batch_adapter: ClassVar[BatchAdapter | None] = None
+    # Plugins may restore a verified local checkpoint during setup.
+    initial_weight_version: int = 0
+
     name: ClassVar[str]
     args_cls: ClassVar[type[EntryArgs]]
     # Logical parallel domains this plugin actually uses. Empty means
     # single-rank only, so unsupported topology cannot silently duplicate a
     # complete model on every rank.
     parallel_domains: ClassVar[frozenset[str]] = frozenset()
+    # A model without layers in this domain can ignore its implicit TP layout.
+    unused_parallel_domains: ClassVar[frozenset[str]] = frozenset()
 
     @classmethod
     def validate_parallel(
@@ -136,7 +144,8 @@ class Entry(abc.ABC):
         model domain the plugin does not declare may only follow a declared
         one: it stays TP-only and its TP groups have the same members as a
         declared domain's TP groups, so the plugin's layers see one layout
-        without implementing anything for that domain.
+        without implementing anything for that domain. An explicitly unused
+        model domain may retain an implicit TP size if it is TP-only.
         """
         world = (
             parallel.infer_replica_world_size()
@@ -163,6 +172,11 @@ class Entry(abc.ABC):
                         continue
                     if not resolved.domain(name).is_tp_only:
                         unsupported[name] = "uses more than tensor parallelism"
+                    elif (
+                        name in cls.unused_parallel_domains
+                        and getattr(parallel, name).tp_size is None
+                    ):
+                        continue
                     elif layout.groups_for(f"{name}_tp") not in declared_tp:
                         unsupported[name] = (
                             f"tp groups differ from {', '.join(declared)}"
@@ -266,6 +280,13 @@ class EngineCore:
                 f"plugin name {name!r} is already registered to {existing.__name__}."
             )
         valid_domains = set(DOMAINS)
+        unused = entry_cls.unused_parallel_domains
+        if unused.intersection(entry_cls.parallel_domains) or not unused.issubset(
+            MODEL_DOMAINS
+        ):
+            raise ValueError(
+                "Unused domains must be disjoint from supported domains and identify model layers"
+            )
         unknown_domains = set(entry_cls.parallel_domains) - valid_domains
         if unknown_domains:
             raise ValueError(
@@ -391,16 +412,30 @@ class EngineCore:
 
         # 8. Initialize the selected model plugin.
         self.entry = entry_cls()
-        quant_plan = self.kernel_selector.policy.quant_plan
-        with (
-            self._stage("plugin_setup"),
-            use_quant_plan(quant_plan if quant_plan is not None else get_active_plan()),
-        ):
-            self.entry.setup(args.plugin_args)
         self._model_lock = threading.Lock()
         self._weight_update_lock = threading.Lock()
         self._weight_update_state = _WeightUpdateState.IDLE
         self._version = 0
+        quant_plan = self.kernel_selector.policy.quant_plan
+        try:
+            with (
+                self._stage("plugin_setup"),
+                use_quant_plan(
+                    quant_plan if quant_plan is not None else get_active_plan()
+                ),
+            ):
+                self.entry.setup(args.plugin_args)
+            self._version = self.entry.initial_weight_version
+            if type(self._version) is not int or self._version < 0:
+                raise ValueError("Invalid initial weight version")
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                error.add_note(
+                    f"Failed to release partially initialized engine: {cleanup}"
+                )
+            raise
 
         # 9. Finalize kernel choices and attach debugging hooks.
         if self.config.runtime.freeze_kernel_choices:
@@ -470,6 +505,7 @@ class EngineCore:
             if self._closed:
                 raise EngineUnavailableError("cannot execute on a closed EngineCore.")
             assert self.entry is not None
+            check_dispatch()
             result = self.entry.step(request)
             if self._dumper is not None:
                 self._dumper.flush_pass()
@@ -491,6 +527,18 @@ class EngineCore:
     def version(self) -> int:
         """Last fully committed in-memory weight version."""
         return self._version
+
+    def accept_policy_pair(self, pair: PolicyPair) -> None:
+        """Install a coordinator publication only while local weights are stable."""
+        with self._weight_update_lock:
+            self._require_usable()
+            if self._closed or self._weight_update_state is not _WeightUpdateState.IDLE:
+                raise EngineUnavailableError("Policy publication requires an idle core")
+            with self._model_lock:
+                accept = getattr(self.entry, "accept_policy_pair", None)
+                if accept is None:
+                    raise NotImplementedError("Entry does not support policy pairs")
+                accept(pair)
 
     def _require_usable(self) -> None:
         if self._weight_update_state is _WeightUpdateState.POISONED:
@@ -534,9 +582,16 @@ class EngineCore:
             # An entry may mutate model state before reporting an error, so mark
             # the session dirty before dispatching the batch.
             self._weight_update_state = _WeightUpdateState.UPDATING_DIRTY
-            self.entry.update_weights(weights)
+            try:
+                self.entry.update_weights(weights)
+            except BaseException:
+                # Never allow a failed bucket to be followed by a successful commit.
+                self._abort_weight_update_locked()
+                raise
 
-    def finish_weight_update(self, version: int | None = None) -> Any:
+    def finish_weight_update(
+        self, version: int | None = None, **validation: Any
+    ) -> Any:
         """Finalize an update and commit its version only after validation."""
         with self._weight_update_lock:
             if self._weight_update_state not in (
@@ -546,19 +601,31 @@ class EngineCore:
                 raise RuntimeError("No weight update is active.")
             try:
                 assert self.entry is not None
-                report = self.entry.finish_weight_update()
-                self._version = self._version + 1 if version is None else int(version)
-                self._weight_update_state = _WeightUpdateState.IDLE
-                return report
-            except Exception:
-                self._weight_update_state = (
-                    _WeightUpdateState.POISONED
-                    if self._weight_update_state is _WeightUpdateState.UPDATING_DIRTY
-                    else _WeightUpdateState.IDLE
+                finish_versioned = getattr(
+                    self.entry, "finish_versioned_weight_update", None
                 )
+                if (
+                    finish_versioned is not None
+                    and version is not None
+                    and type(version) is not int
+                ):
+                    raise TypeError("Versioned updates require an integer version")
+                next_version = self._version + 1 if version is None else int(version)
+                if finish_versioned is None:
+                    if validation:
+                        raise TypeError(
+                            "Entry does not support versioned weight validation"
+                        )
+                    report = self.entry.finish_weight_update()
+                else:
+                    report = finish_versioned(next_version, **validation)
+            except BaseException:
+                self._abort_weight_update_locked()
                 raise
-            finally:
-                self._model_lock.release()
+            self._version = next_version
+            self._weight_update_state = _WeightUpdateState.IDLE
+            self._model_lock.release()
+            return report
 
     def _abort_weight_update_locked(self) -> None:
         """Abort an active update while ``_weight_update_lock`` is held."""
@@ -651,6 +718,7 @@ class Engine:
     """Public facade over inline, managed, distributed, and external execution."""
 
     _plugins: ClassVar[dict[str, type[Entry]]] = EngineCore._plugins
+    _scheduler: RequestScheduler | None = None
 
     @classmethod
     def register(cls, entry_cls: type[Entry]) -> type[Entry]:
@@ -667,6 +735,7 @@ class Engine:
         args: EngineArgs,
         *,
         deployment: DeploymentConfig | None = None,
+        scheduling: SchedulingConfig | None = None,
     ) -> None:
         if not isinstance(args, EngineArgs):
             raise TypeError(f"Engine expects EngineArgs, got {type(args).__name__}.")
@@ -675,6 +744,8 @@ class Engine:
                 "deployment must be a DeploymentConfig, got "
                 f"{type(deployment).__name__}."
             )
+        if scheduling is not None and not isinstance(scheduling, SchedulingConfig):
+            raise TypeError("scheduling must be a SchedulingConfig")
         deployment_config = deployment or DeploymentConfig()
         resolved = _resolve_engine_config(args)
         resolved_args = replace(args, config=resolved)
@@ -703,12 +774,20 @@ class Engine:
             deployment_config,
         )
         self._core = self._dispatcher.core
-        if deployment_config.auto_start:
-            try:
+        try:
+            if deployment_config.auto_start:
                 self._dispatcher.setup()
-            except BaseException:
-                self._dispatcher.close()
-                raise
+            if scheduling is not None:
+                if self._mode == "external" and world_size > 1:
+                    raise ValueError(
+                        "Schedule requests before fan-out to external ranks"
+                    )
+                self._scheduler = RequestScheduler(
+                    self._dispatcher.executors, scheduling, entry_cls.batch_adapter
+                )
+        except BaseException:
+            self._dispatcher.close()
+            raise
 
     @property
     def entry(self) -> Entry | None:
@@ -724,6 +803,8 @@ class Engine:
         """Run one request synchronously through the selected backend."""
         if self._closed:
             raise EngineUnavailableError("cannot execute on a closed Engine.")
+        if self._scheduler is not None:
+            return self._scheduler.submit(request).result()
         return self._dispatcher.step(request)
 
     def rollout_step(self, request: Any, **kwargs: Any) -> Any:
@@ -744,6 +825,14 @@ class Engine:
                 "weight versions require an inline or single external core."
             )
         return self._core.version
+
+    def accept_policy_pair(self, pair: PolicyPair) -> None:
+        """Consume an external publication on an inline or external core."""
+        if self._closed or self._core is None:
+            raise EngineUnavailableError(
+                "Policy publication requires an open local core"
+            )
+        self._core.accept_policy_pair(pair)
 
     def begin_weight_update(self) -> None:
         """Begin a streamed hot update on the local core."""
@@ -768,15 +857,17 @@ class Engine:
             )
         self._core.update_weights(weights)
 
-    def finish_weight_update(self, version: int | None = None) -> Any:
-        """Finalize a streamed update on the local core."""
+    def finish_weight_update(
+        self, version: int | None = None, **validation: Any
+    ) -> Any:
+        """Finalize locally, forwarding optional checks to the versioned entry."""
         if self._closed:
             raise EngineUnavailableError("cannot execute on a closed Engine.")
         if self._core is None:
             raise EngineUnavailableError(
                 "weight updates require an inline or single external core."
             )
-        return self._core.finish_weight_update(version=version)
+        return self._core.finish_weight_update(version=version, **validation)
 
     def abort_weight_update(self) -> None:
         """Abort a streamed update on the local core."""
@@ -794,10 +885,37 @@ class Engine:
             raise EngineUnavailableError("cannot set up a closed Engine.")
         self._dispatcher.setup()
 
-    def submit(self, request: Any) -> Future[Any]:
+    def rebuild_replica(self, replica_id: int) -> int:
+        """Reload a failed isolated local replica from its original checkpoint.
+
+        Returns the new process generation. Failed requests stay failed. Keep
+        the checkpoint immutable for the lifetime of this deployment.
+        """
+        if self._closed or not self.deployment.isolate_replicas:
+            raise EngineUnavailableError(
+                "Use DeploymentConfig.local(isolate_replicas=True)"
+            )
+        if type(replica_id) is not int or not 0 <= replica_id < len(
+            self._dispatcher.executors
+        ):
+            raise ValueError("Unknown replica ID")
+        return self._dispatcher.executors[replica_id].rebuild()
+
+    def submit(
+        self,
+        request: Any,
+        *,
+        priority: int = 0,
+        deadline: float | None = None,
+        replica_id: int | None = None,
+    ) -> Future[Any]:
         """Submit a request and return a backend-independent Future.
 
-        On the inline backend a queued (not yet started) request can still be
+        With SchedulingConfig, deadline is an absolute monotonic time. Higher
+        priority wins. Cancellation discards an already running result.
+        The scheduler's ScheduledFuture.dispatch records replica_id, batch_size
+        and queue_s once a replica takes the request.
+        Without scheduling, on the inline backend a queued request can still be
         cancelled through ``Future.cancel()``; managed backends dispatch to
         worker pipes immediately, so their futures are never cancellable.
         """
@@ -807,6 +925,14 @@ class Engine:
                 EngineUnavailableError("cannot execute on a closed Engine.")
             )
             return future
+        if self._scheduler is not None:
+            return self._scheduler.submit(
+                request, priority=priority, deadline=deadline, replica_id=replica_id
+            )
+        if priority or deadline is not None or replica_id is not None:
+            raise ValueError(
+                "Request controls require Engine(scheduling=SchedulingConfig(...))"
+            )
         return self._dispatcher.submit(request)
 
     def close(self) -> None:
@@ -814,7 +940,14 @@ class Engine:
         if self._closed:
             return
         self._closed = True
-        self._dispatcher.close()
+        try:
+            # Queued inference can be waiting for a transaction's model lock.
+            if isinstance(self._core, EngineCore):
+                self._core.abort_weight_update()
+        finally:
+            if self._scheduler is not None:
+                self._scheduler.close()
+            self._dispatcher.close()
 
     def __enter__(self) -> "Engine":
         self.setup()
@@ -828,6 +961,7 @@ __all__ = [
     "EngineArgs",
     "Engine",
     "DeploymentConfig",
+    "SchedulingConfig",
     "EngineUnavailableError",
     "Entry",
     "EntryArgs",

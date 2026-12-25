@@ -9,9 +9,38 @@ pending futures.
 
 from __future__ import annotations
 
-from concurrent.futures import Future
+from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError, Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Protocol
+
+
+_dispatch_check: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "phyai_dispatch_check", default=None
+)
+
+
+@contextmanager
+def scheduled_dispatch(ready: Callable[[], bool]) -> Iterator[None]:
+    """Keep cancellation local to the scheduler thread, outside the worker payload."""
+    token = _dispatch_check.set(ready)
+    try:
+        yield
+    finally:
+        _dispatch_check.reset(token)
+
+
+def check_dispatch() -> None:
+    """Check once at the last safe point before inference or rank fan-out."""
+    ready = _dispatch_check.get()
+    if ready is not None:
+        _dispatch_check.set(None)
+        if not ready():
+            raise CancelledError(
+                "Scheduled request cancelled or expired before dispatch"
+            )
 
 
 class EngineUnavailableError(RuntimeError):
