@@ -5,26 +5,6 @@ from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from phyai_kernel import jit_utils
 from phyai_kernel.cuda.jit.t5_gelu import t5_gelu
 from phyai_kernel.jit_utils import jit
-from phyai_kernel.triton import (
-    adarmsnorm,
-    causal_conv1d_silu_split_qkv,
-    channel_l2_norm,
-    create_paged_kv_indices,
-    fused_add_rmsnorm,
-    gemma_fused_add_rmsnorm,
-    gemma_rmsnorm,
-    layernorm,
-    layernorm_modulate,
-    layernorm_gated_residual,
-    masked_embedding_lookup,
-    modulate,
-    qk_rmsnorm_rope,
-    rmsnorm,
-    rmsnorm_cast_affine,
-    rmsnorm_hf,
-    rmsnorm_silu_mul,
-    situ_and_mul,
-)
 
 try:
     __version__ = _pkg_version("phyai-kernel")
@@ -55,3 +35,14 @@ __all__ = [
     "t5_gelu",
     "situ_and_mul",
 ]
+
+
+def __getattr__(name: str):
+    # Catalog discovery reads CUDA metadata even on hosts without Triton.
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from phyai_kernel import triton
+
+    value = getattr(triton, name)
+    globals()[name] = value
+    return value
