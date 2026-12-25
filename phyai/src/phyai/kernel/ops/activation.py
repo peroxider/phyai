@@ -74,6 +74,39 @@ def _iluvatar(function_name: str):
     return prepare
 
 
+def _ascend_swiglu(facts, params):
+    from torch_npu import npu_swiglu
+
+    def gated(value):
+        return npu_swiglu(value.contiguous())
+
+    return gated
+
+
+def _ascend_gelu_mul(facts, params):
+    import torch
+    from torch_npu import npu_gelu_mul
+
+    approximate = "tanh" if facts.lookup("attrs.activation") == "gelu_tanh" else "none"
+
+    def gated(value):
+        if value.dim() < 2 or value.dim() > 8:
+            lhs, rhs = value.chunk(2, dim=-1)
+            return torch.nn.functional.gelu(lhs, approximate=approximate) * rhs
+        return npu_gelu_mul(value, approximate=approximate)
+
+    return gated
+
+
+def _ascend_silu(facts, params):
+    from torch_npu import npu_silu
+
+    def silu(value):
+        return npu_silu(value.contiguous())
+
+    return silu
+
+
 def _torch(name: str, *, gated: bool):
     """Prepare one exact Torch activation topology."""
 
@@ -214,6 +247,93 @@ def register(catalog: Catalog) -> None:
                 },
             )
             for activation, function_name in FLASHINFER_KERNELS
+        )
+        + (
+            Impl(
+                kernel_id="ascend.activation.silu_and_mul",
+                op="activation",
+                priority=Priority.OPTIMIZED + 2,
+                when=all_of(
+                    device.vendor == "ascend",
+                    lib.has("torch_npu_swiglu"),
+                    dtype.input.in_({"bf16", "fp16", "fp32"}),
+                    attrs.gated,
+                    attrs.activation == "silu",
+                    shape.hidden > 0,
+                    shape.hidden % 2 == 0,
+                ),
+                prepare=_ascend_swiglu,
+                metadata={
+                    "package": "torch_npu",
+                    "activation": "silu",
+                    "gated": True,
+                },
+            ),
+            Impl(
+                kernel_id="ascend.activation.silu",
+                op="activation",
+                priority=Priority.OPTIMIZED + 2,
+                when=all_of(
+                    device.vendor == "ascend",
+                    lib.has("torch_npu_silu"),
+                    dtype.input.in_({"fp16", "fp32"}),
+                    attrs.gated == False,
+                    attrs.activation == "silu",
+                    shape.hidden > 0,
+                ),
+                prepare=_ascend_silu,
+                metadata={
+                    "package": "torch_npu",
+                    "activation": "silu",
+                    "gated": False,
+                },
+            ),
+            Impl(
+                kernel_id="ascend.activation.gelu_and_mul",
+                op="activation",
+                priority=Priority.OPTIMIZED + 2,
+                when=all_of(
+                    device.vendor == "ascend",
+                    lib.has("torch_npu_gelu_mul"),
+                    dtype.input.in_({"bf16", "fp16", "fp32"}),
+                    attrs.gated,
+                    attrs.activation == "gelu",
+                    shape.hidden > 0,
+                    shape.hidden % 2 == 0,
+                    shape.hidden <= 1024,
+                    shape.tokens > 0,
+                    shape.tokens <= 200000,
+                ),
+                prepare=_ascend_gelu_mul,
+                metadata={
+                    "package": "torch_npu",
+                    "activation": "gelu",
+                    "gated": True,
+                },
+            ),
+            Impl(
+                kernel_id="ascend.activation.gelu_tanh_and_mul",
+                op="activation",
+                priority=Priority.OPTIMIZED + 2,
+                when=all_of(
+                    device.vendor == "ascend",
+                    lib.has("torch_npu_gelu_mul"),
+                    dtype.input.in_({"bf16", "fp16", "fp32"}),
+                    attrs.gated,
+                    attrs.activation == "gelu_tanh",
+                    shape.hidden > 0,
+                    shape.hidden % 2 == 0,
+                    shape.hidden <= 1024,
+                    shape.tokens > 0,
+                    shape.tokens <= 200000,
+                ),
+                prepare=_ascend_gelu_mul,
+                metadata={
+                    "package": "torch_npu",
+                    "activation": "gelu_tanh",
+                    "gated": True,
+                },
+            ),
         )
         + (
             Impl(

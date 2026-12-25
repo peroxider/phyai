@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import warnings
 
 import pytest
 import torch
@@ -8,6 +9,40 @@ import torch
 from phyai import device as runtime
 from phyai.engine_config import EngineConfig
 from phyai.kernel.device import probe_device, profile_torch_device
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The operator 'aten::x' is not currently supported on the NPU backend "
+        "and will fall back to run on the CPU.",
+        "CAUTION: The operator aten::logit will fallback to run on the CPU.",
+        "Operator warning:\nfall back to CPU",
+        "npu_cpu_fallback: aten::x",
+    ],
+)
+def test_npu_fallback_warning_fails_even_when_silenced(monkeypatch, message):
+    previous = torch.is_warn_always_enabled()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        monkeypatch.setattr(warnings, "showwarning", lambda *a, **kw: None)
+        filters = warnings.filters.copy()
+        for _ in range(2):
+            with pytest.raises(UserWarning), runtime.reject_npu_cpu_fallback("npu"):
+                assert torch.is_warn_always_enabled()
+                warnings.warn(message, UserWarning)
+            assert torch.is_warn_always_enabled() == previous
+            assert warnings.filters == filters
+
+
+def test_npu_guard_keeps_other_backends_and_device_fallbacks():
+    with (
+        pytest.warns(UserWarning, match="acl_op"),
+        runtime.reject_npu_cpu_fallback("npu"),
+    ):
+        warnings.warn("LSTM fallback to acl_op", UserWarning)
+    with pytest.warns(UserWarning, match="CPU"), runtime.reject_npu_cpu_fallback("cpu"):
+        warnings.warn("fall back to CPU", UserWarning)
 
 
 def test_explicit_target_does_not_probe_the_default_accelerator(monkeypatch):
@@ -109,6 +144,39 @@ def test_registration_applies_after_eager_only_lookup(monkeypatch):
     assert EngineConfig.auto(target="xpu:1").runtime.use_cuda_graph
     with pytest.raises(ValueError, match="already registered"):
         runtime.register_device_backend(runtime.DeviceBackend("xpu"))
+
+
+def test_builtin_ascend_backend_is_lazy(tmp_path):
+    (tmp_path / "torch_npu.py").write_text(
+        "import torch, types\n"
+        "torch.utils.rename_privateuse1_backend('npu')\n"
+        "npu = types.ModuleType('torch.npu')\n"
+        "npu.NPUGraph = object\n"
+        "npu.graph = object\n"
+        "torch._register_device_module('npu', npu)\n"
+    )
+    script = """
+import sys
+from phyai.device import get_device_backend, parse_device
+from phyai.parallel.dist import default_backend_for_device
+assert get_device_backend("cpu").graph is None
+assert "torch_npu" not in sys.modules
+assert str(parse_device("npu:2")) == "npu:2"
+backend = get_device_backend("npu")
+assert backend is get_device_backend("npu:1")
+assert backend.graph.create is backend.module.NPUGraph
+assert backend.graph.capture is backend.module.graph
+assert default_backend_for_device("npu:2") == "hccl"
+"""
+    subprocess.run(
+        [sys.executable, "-c", script],
+        env={
+            **os.environ,
+            "TORCH_DEVICE_BACKEND_AUTOLOAD": "0",
+            "PYTHONPATH": os.pathsep.join((str(tmp_path), *sys.path)),
+        },
+        check=True,
+    )
 
 
 def test_installed_backend_can_define_its_privateuse1_name(tmp_path):

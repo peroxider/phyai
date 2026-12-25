@@ -219,7 +219,7 @@ RMSNORM_LAYOUT = any_of(attrs.rank.is_none(), attrs.rank.in_({2, 3}))
 
 
 def _gemma(facts) -> bool:
-    return facts.lookup("attrs.variant") == "gemma"
+    return facts is not None and facts.lookup("attrs.variant") == "gemma"
 
 
 def _rmsnorm_flattened(function):
@@ -275,6 +275,33 @@ def _mcflashinfer_rmsnorm_add(facts, params):
         return x, residual
 
     return wrapped
+
+
+def _ascend_rmsnorm(facts, params):
+    import torch_npu
+
+    function = torch_npu.npu_gemma_rms_norm if _gemma(facts) else torch_npu.npu_rms_norm
+
+    def rmsnorm(x, weight, eps):
+        output, _ = function(x, weight.contiguous(), epsilon=eps)
+        return output
+
+    return _rmsnorm_flattened(rmsnorm)
+
+
+def _ascend_layernorm(facts, params):
+    import torch_npu
+
+    def layernorm(x, weight, bias, eps):
+        return torch_npu.npu_layer_norm_eval(
+            x.contiguous(),
+            (x.shape[-1],),
+            weight.contiguous(),
+            None if bias is None else bias.contiguous(),
+            eps,
+        )
+
+    return layernorm
 
 
 def _aiter_rmsnorm(facts, params):
@@ -596,6 +623,27 @@ def register(catalog: Catalog) -> None:
                 params={"weight": matches_activation()},
             ),
             Impl(
+                kernel_id="ascend.rmsnorm",
+                op="rmsnorm",
+                priority=Priority.OPTIMIZED,
+                when=all_of(
+                    device.vendor == "ascend",
+                    any_of(
+                        all_of(lib.has("torch_npu"), attrs.variant != "gemma"),
+                        all_of(
+                            lib.has("torch_npu_gemma_rms_norm"),
+                            attrs.variant == "gemma",
+                        ),
+                    ),
+                    dtype.input.in_({"bf16", "fp16"}),
+                    dtype.weight == dtype.input,
+                    RMSNORM_LAYOUT,
+                ),
+                prepare=_ascend_rmsnorm,
+                params={"weight": matches_activation()},
+                metadata={"package": "torch_npu"},
+            ),
+            Impl(
                 kernel_id="aiter.rmsnorm",
                 op="rmsnorm",
                 priority=Priority.OPTIMIZED + 2,
@@ -688,6 +736,21 @@ def register(catalog: Catalog) -> None:
                 params={"weight": any_float()},
             ),
             # LayerNorm.
+            Impl(
+                kernel_id="ascend.layernorm",
+                op="layernorm",
+                priority=Priority.OPTIMIZED + 2,
+                when=all_of(
+                    device.vendor == "ascend",
+                    lib.has("torch_npu_layer_norm_eval"),
+                    dtype.input.in_({"bf16", "fp16", "fp32"}),
+                    dtype.weight == dtype.input,
+                    implies(attrs.bias, dtype.bias == dtype.input),
+                ),
+                prepare=_ascend_layernorm,
+                params={"weight": matches_activation(), "bias": matches_activation()},
+                metadata={"package": "torch_npu"},
+            ),
             Impl(
                 kernel_id="iluvatar.layernorm",
                 op="layernorm",

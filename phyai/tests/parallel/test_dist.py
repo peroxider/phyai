@@ -18,6 +18,33 @@ import phyai.parallel.dist as D
 from phyai.device import DeviceBackend
 
 
+def test_hccl_dispatch_rejects_other_groups_and_host_tensors(monkeypatch):
+    from phyai.parallel import Mode, Op
+    from phyai.parallel.backends import HcclBackend, NcclBackend
+
+    with pytest.raises(ValueError, match="NPU"):
+        D.resolve_collective_device("cpu", backend="hccl")
+    backend = HcclBackend()
+    pg = object()
+    args = dict(
+        op=Op.ALL_REDUCE,
+        mode=Mode.EAGER,
+        nbytes=4,
+        dtype=torch.float32,
+        world_size=2,
+        topology=None,
+        pg=pg,
+    )
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    assert backend.can_handle(**args)
+    assert not NcclBackend().can_handle(**args)
+    with pytest.raises(ValueError, match="NPU"):
+        backend.execute(op=Op.ALL_REDUCE, pg=pg, input=torch.ones(1))
+    monkeypatch.setattr(dist, "get_backend", lambda group: "nccl")
+    assert not backend.can_handle(**args)
+    assert NcclBackend().can_handle(**args)
+
+
 @pytest.fixture(autouse=True)
 def _restore_environ():
     saved = dict(os.environ)

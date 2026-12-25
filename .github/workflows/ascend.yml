@@ -1,0 +1,34 @@
+name: Ascend backend contracts
+on:
+  pull_request:
+    paths:
+      - "phyai/src/phyai/**"
+      - "phyai-kernel/phyai_kernel/**"
+      - "phyai-utils-tools/src/phyai_utils_tools/**"
+      - "phyai*/pyproject.toml"
+      - "phyai-kernel/hatch_build.py"
+      - "phyai/tests/**"
+      - "benchmark/bench_hccl.py"
+      - "scripts/*ascend*"
+      - ".github/workflows/ascend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: bash scripts/test_ascend.sh cpu
+      - name: Save CPU contract reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ascend-cpu-reports
+          path: .cache/ascend-cpu-run.*/*.json
+          include-hidden-files: true
+          if-no-files-found: warn

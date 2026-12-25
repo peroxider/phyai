@@ -9,8 +9,9 @@ CUDA and ROCm share the same PyTorch device type and graph implementation.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+import warnings
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import entry_points
@@ -18,6 +19,30 @@ from types import ModuleType
 from typing import Protocol
 
 import torch
+
+
+@contextmanager
+def reject_npu_cpu_fallback(device_type: str) -> Iterator[None]:
+    """Fail standalone NPU checks on CPU fallback warnings, even on nonzero ranks.
+
+    PyTorch's warn-once switch is process-wide. Use this in isolated validation
+    workers only. Silent vendor-internal transfers still need a device trace.
+    """
+    if device_type != "npu":
+        yield
+        return
+    previous = torch.is_warn_always_enabled()
+    with warnings.catch_warnings():
+        # Match both torch_npu's generic fallback and op-specific CAUTION warnings.
+        warnings.filterwarnings(
+            "error",
+            message=r"(?s).*(?:\bfall[ -]?back\s+to\s+(?:run\s+on\s+)?(?:the\s+)?cpu\b|\bnpu_cpu_fallback\b)",
+        )
+        torch.set_warn_always(True)
+        try:
+            yield
+        finally:
+            torch.set_warn_always(previous)
 
 
 class CapturedGraph(Protocol):
@@ -79,6 +104,20 @@ def register_device_backend(backend: DeviceBackend) -> None:
 def _installed_device_backend(device_type: str) -> DeviceBackend:
     matches = entry_points(group="phyai.device_backends", name=device_type)
     if not matches:
+        if device_type == "npu":
+            try:
+                import torch_npu
+            except ImportError as exc:
+                raise RuntimeError(
+                    "An NPU target requires torch_npu matching PyTorch and CANN"
+                ) from exc
+            npu = torch_npu.npu
+            graph = None
+            if hasattr(npu, "NPUGraph") and hasattr(npu, "graph"):
+                graph = GraphBackend(npu.NPUGraph, npu.graph)
+            backend = DeviceBackend("npu", graph=graph, distributed_backend="hccl")
+            register_device_backend(backend)
+            return backend
         return DeviceBackend(device_type)
     if len(matches) > 1:
         raise ValueError(f"Multiple installed device backends for {device_type!r}")

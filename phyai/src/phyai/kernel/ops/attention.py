@@ -132,6 +132,26 @@ ILUVATAR_PAGED = all_of(
 
 # SDPA supports padded layouts.
 SDPA_ATTENTION = attrs.layout == "padded"
+ASCEND_ATTENTION = all_of(
+    device.vendor == "ascend",
+    lib.has("torch_npu_fusion_attention"),
+    SDPA_ATTENTION,
+    dtype.input.in_(HALF_FLOATS),
+    same(dtype.input, dtype.key, dtype.value),
+    shape.head_dim.in_({64, 128}),
+    shape.tokens > 0,
+    shape.kv_tokens > 0,
+    attrs.mask_kind.is_none(),
+    attrs.masked != True,
+    attrs.has_attn_bias != True,
+    attrs.sliding_window.is_none(),
+    attrs.logits_soft_cap.is_none(),
+    # The short causal prompt uses an explicit triangular mask. Long GEN
+    # sequences are bidirectional and do not allocate a quadratic mask.
+    implies(
+        attrs.causal, all_of(same(shape.tokens, shape.kv_tokens), shape.tokens <= 2048)
+    ),
+)
 HYGON_BW1000 = (device.vendor == "amd") & (device.arch == "gfx936")
 HYGON_RAGGED_ATTENTION = all_of(
     attrs.layout == "ragged",
@@ -224,6 +244,10 @@ ATTENTION_FLASHINFER_CLS = (
 ATTENTION_SDPA_CLS = (
     "phyai.layers.attention.nocache.backends.sdpa",
     "SdpaAttentionBackend",
+)
+ATTENTION_ASCEND_CLS = (
+    "phyai.layers.attention.nocache.backends.ascend",
+    "AscendAttentionBackend",
 )
 ATTENTION_HYGON_CLS = (
     "phyai.layers.attention.nocache.backends.hygon",
@@ -423,6 +447,14 @@ def register(catalog: Catalog) -> None:
                     ATTENTION_FLASHINFER_CLS, graph_defaults=RAGGED_CAPTURE_DEFAULTS
                 ),
                 metadata={"package": "flashinfer"},
+            ),
+            Impl(
+                kernel_id="ascend.attention",
+                op="attention",
+                priority=Priority.OPTIMIZED + 1,
+                when=ASCEND_ATTENTION,
+                prepare=_backend_prepare(ATTENTION_ASCEND_CLS),
+                metadata={"package": "torch_npu"},
             ),
             Impl(
                 kernel_id="sdpa.attention",

@@ -46,6 +46,23 @@ ILUVATAR_ROPE = all_of(
 )
 
 
+ASCEND_ROPE = all_of(
+    device.vendor == "ascend",
+    lib.has("torch_npu_rotary_mul"),
+    dtype.input.in_({"bf16", "fp16", "fp32"}),
+    shape.head_dim > 0,
+    shape.head_dim % 2 == 0,
+    shape.head_dim < 896,
+    shape.rotary_dim > 0,
+    shape.rotary_dim <= shape.head_dim,
+    shape.rotary_dim % 2 == 0,
+    shape.heads_q > 0,
+    shape.heads_q < 1000,
+    shape.heads_k > 0,
+    shape.heads_k < 1000,
+)
+
+
 def _flatten_tokens(positions, q, k):
     """Normalize padded/ragged Q, K, positions to flat ``(nnz, H*D)`` / ``(nnz,)``."""
     head_dim = q.shape[-1]
@@ -134,6 +151,89 @@ def _aiter(facts, params):
     return rope
 
 
+def _ascend(facts, params):
+    import torch
+    import torch_npu
+
+    from phyai.layers.rotary_embedding import gather_cos_sin
+
+    interleave = bool(facts.lookup("attrs.interleave"))
+    rotary_mode = "interleave" if interleave else "half"
+    rotary_dim = int(facts.lookup("shape.rotary_dim"))
+    fallback = _eager(facts, params)
+
+    def rope(positions, q, k, cos_sin_cache):
+        if (
+            q.dim() not in (3, 4)
+            or q.dim() != k.dim()
+            or q.dtype != k.dtype
+            or q.shape[-1] != k.shape[-1]
+            or q.shape[-1] >= 896
+            or q.shape[-1] % 2
+            or rotary_dim <= 0
+            or rotary_dim > q.shape[-1]
+            or rotary_dim % 2
+            or cos_sin_cache.shape[-1] != rotary_dim
+            or not q.is_contiguous()
+            or not k.is_contiguous()
+        ):
+            return fallback(positions, q, k, cos_sin_cache)
+        batch = 1 if q.dim() == 3 else q.shape[0]
+        heads = max(q.shape[-2], k.shape[-2])
+        if interleave:
+            if batch * heads >= 1000:
+                return fallback(positions, q, k, cos_sin_cache)
+        elif batch >= 1000 or heads >= 1000:
+            return fallback(positions, q, k, cos_sin_cache)
+        if q.dim() == 3:
+            if positions.dim() != 1 or positions.shape[0] != q.shape[0]:
+                return fallback(positions, q, k, cos_sin_cache)
+        elif positions.dim() == 1:
+            if positions.shape[0] != q.shape[1]:
+                return fallback(positions, q, k, cos_sin_cache)
+        elif positions.dim() == 2:
+            if positions.shape != q.shape[:2]:
+                return fallback(positions, q, k, cos_sin_cache)
+            if interleave and q.shape[0] != 1:
+                return fallback(positions, q, k, cos_sin_cache)
+        else:
+            return fallback(positions, q, k, cos_sin_cache)
+        cos, sin = gather_cos_sin(cos_sin_cache, positions, interleave=interleave)
+        cos = cos.to(dtype=q.dtype, device=q.device)
+        sin = sin.to(dtype=q.dtype, device=q.device)
+        if q.dim() == 3:
+            q4, k4 = q.unsqueeze(0), k.unsqueeze(0)
+            cos4 = cos.unsqueeze(0).unsqueeze(2)
+            sin4 = sin.unsqueeze(0).unsqueeze(2)
+        elif positions.dim() == 1:
+            q4, k4 = q, k
+            cos4 = cos.unsqueeze(0).unsqueeze(2)
+            sin4 = sin.unsqueeze(0).unsqueeze(2)
+        else:
+            q4, k4 = q, k
+            cos4 = cos.unsqueeze(2)
+            sin4 = sin.unsqueeze(2)
+
+        def apply(value, value_cos, value_sin):
+            if rotary_dim < value.shape[-1]:
+                rotated = torch_npu.npu_rotary_mul(
+                    value[..., :rotary_dim].contiguous(),
+                    value_cos,
+                    value_sin,
+                    rotary_mode,
+                )
+                return torch.cat((rotated, value[..., rotary_dim:]), dim=-1)
+            return torch_npu.npu_rotary_mul(value, value_cos, value_sin, rotary_mode)
+
+        q_out = apply(q4, cos4, sin4)
+        k_out = apply(k4, cos4, sin4)
+        if q.dim() == 3:
+            return q_out.squeeze(0), k_out.squeeze(0)
+        return q_out, k_out
+
+    return rope
+
+
 def _triton_rounded(facts, params):
     from phyai.layers.rotary_embedding import gather_cos_sin
     from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
@@ -214,6 +314,14 @@ def register(catalog: Catalog) -> None:
                 when=ILUVATAR_ROPE,
                 prepare=_iluvatar,
                 metadata={"package": "iluvatar"},
+            ),
+            Impl(
+                kernel_id="ascend.rope",
+                op="rope",
+                priority=Priority.OPTIMIZED + 2,
+                when=ASCEND_ROPE,
+                prepare=_ascend,
+                metadata={"package": "torch_npu"},
             ),
             Impl(
                 kernel_id="eager.rope",

@@ -417,14 +417,24 @@ def test_autotune_degrades_to_priority_order_when_it_cannot_measure(tmp_path):
 # --------------------------------------------------------------------------- #
 
 
-def test_param_dtypes_follow_the_real_catalog_contracts():
+@pytest.mark.parametrize(("flashinfer", "affine"), [(True, "fp32"), (False, "bf16")])
+def test_param_dtypes_follow_the_real_catalog_contracts(
+    monkeypatch, flashinfer, affine
+):
     """layernorm gamma is fp32 (FlashInfer's contract), rmsnorm gamma follows
     the activation (FlashInfer reads it through the input type), and a CPU
     host uses the reference contract."""
+    # A synthetic CUDA profile must not depend on the test host's installed wheels.
+    monkeypatch.setattr(
+        "phyai.kernel.selector.library_facts",
+        lambda names: {
+            f"lib.{name}": name == "flashinfer" and flashinfer for name in names
+        },
+    )
     cuda = Selector(build_catalog(), device="nvidia:SM90")
     assert cuda.param_dtypes(
         "layernorm", activation="bf16", known={"attrs.bias": True}
-    ) == {"weight": "fp32", "bias": "fp32"}
+    ) == {"weight": affine, "bias": affine}
     assert cuda.param_dtypes("rmsnorm", activation="bf16") == {"weight": "bf16"}
     cpu = Selector(build_catalog(), device="cpu")
     assert cpu.param_dtypes("layernorm", activation="fp32") == {

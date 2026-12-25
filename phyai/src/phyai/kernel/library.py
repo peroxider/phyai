@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from importlib.metadata import PackageNotFoundError, version
 
 from phyai.utils.logging import get_logger
@@ -31,6 +32,7 @@ _DISTRIBUTIONS = {
     "fla": "flash-linear-attention",
     "flash_qla": "flash-qla",
     "humming": "humming-kernels",
+    "torch_npu_fusion_attention": "torch-npu",
 }
 
 #: Import name -> module whose ``available()`` probes it, for libraries that
@@ -39,6 +41,20 @@ _DELEGATED_PROBES = {
     "aiter": "phyai_kernel.aiter.availability",
     # Iluvatar paged attention loads libcuinfer from the CoreX toolkit.
     "iluvatar": "phyai_kernel.iluvatar.availability",
+}
+
+#: Ascend capability names -> torch_npu operator that provides them. Probes
+#: read only an already-imported module so a selector never initializes a
+#: second vendor runtime.
+_TORCH_NPU_PROBES = {
+    "torch_npu": "npu_rms_norm",
+    "torch_npu_fusion_attention": "npu_fusion_attention",
+    "torch_npu_swiglu": "npu_swiglu",
+    "torch_npu_gelu_mul": "npu_gelu_mul",
+    "torch_npu_silu": "npu_silu",
+    "torch_npu_rotary_mul": "npu_rotary_mul",
+    "torch_npu_layer_norm_eval": "npu_layer_norm_eval",
+    "torch_npu_gemma_rms_norm": "npu_gemma_rms_norm",
 }
 
 _probes: dict[str, bool] = {}
@@ -70,6 +86,11 @@ def _mcflashinfer_aot_available(name: str) -> bool:
 def library_available(name: str) -> bool:
     """Return whether a library is usable, memoized for the process lifetime."""
 
+    if name in _TORCH_NPU_PROBES:
+        # Device initialization owns PrivateUse1 registration. Probing a CUDA
+        # selector must not import a second vendor's runtime.
+        op = _TORCH_NPU_PROBES[name]
+        return callable(getattr(sys.modules.get("torch_npu"), op, None))
     cached = _probes.get(name)
     if cached is not None:
         return cached
@@ -79,6 +100,9 @@ def library_available(name: str) -> bool:
         if name in _MCFLASHINFER_AOT_LIBS:
             if not _mcflashinfer_aot_available(name):
                 raise ImportError(f"{name} AOT kernel unavailable")
+        elif name == "phyai_kernel":
+            # Preserve the capability check after making Triton exports lazy.
+            importlib.import_module("phyai_kernel.triton")
         elif probe is None:
             importlib.import_module(name)
         elif not importlib.import_module(probe).available():
