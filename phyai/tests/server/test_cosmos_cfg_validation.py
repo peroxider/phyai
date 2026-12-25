@@ -18,6 +18,30 @@ from phyai.models.cosmos3.guidance import combine_cfg
 
 
 @pytest.mark.parametrize("entry", (Cosmos3Entry, Cosmos3PolicyEntry))
+@pytest.mark.parametrize(
+    "tp,cp,sp", [(1, 2, False), (2, 1, True), (2, 2, True), (2, 4, False)]
+)
+def test_gen_parallel_layouts(entry: type, tp: int, cp: int, sp: bool) -> None:
+    parallel = ParallelConfig(
+        dense=DenseParallelConfig(tp_size=tp, dp_size=cp, sequence_parallel=sp),
+        attention=AttentionParallelConfig(tp_size=tp, cp_size=cp),
+    )
+    entry.validate_parallel(parallel)
+    assert parallel.infer_replica_world_size() == tp * cp
+
+
+@pytest.mark.parametrize("entry", (Cosmos3Entry, Cosmos3PolicyEntry))
+def test_cp_rejects_unrelated_moe_partition(entry: type) -> None:
+    parallel = ParallelConfig(
+        dense=DenseParallelConfig(tp_size=1, dp_size=2),
+        attention=AttentionParallelConfig(tp_size=1, cp_size=2),
+        moe=MoeParallelConfig(ep_size=2),
+    )
+    with pytest.raises(ValueError, match="moe"):
+        entry.validate_parallel(parallel)
+
+
+@pytest.mark.parametrize("entry", (Cosmos3Entry, Cosmos3PolicyEntry))
 def test_cfg_parallel_rejects_more_than_two_branches(entry: type) -> None:
     with pytest.raises(ValueError, match="cfg_size=1 or 2"):
         entry.validate_parallel(ParallelConfig(outer=OuterParallelConfig(cfg_size=3)))

@@ -503,8 +503,9 @@ class Cosmos3ImagePreprocessStep(ProcessorStep):
 
         tensors = []
         for arr in processed_frames:
-            t = torch.from_numpy(arr).permute(2, 0, 1).float()
-            t = t / 127.5 - 1.0
+            # PIL can expose read-only pixels. Own the FP32 buffer before normalizing.
+            t = torch.from_numpy(arr.astype(np.float32)).permute(2, 0, 1)
+            t.div_(127.5).sub_(1.0)
             tensors.append(t)
 
         pixel_values = torch.stack(tensors, dim=1).unsqueeze(0)

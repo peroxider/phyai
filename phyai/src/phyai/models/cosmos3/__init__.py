@@ -27,9 +27,17 @@ from phyai.models.cosmos3.requests_cosmos3 import (
     Cosmos3T2VRequest,
     pixel_to_latent_shape,
 )
-from phyai.models.cosmos3.requests_cosmos3_policy import Cosmos3ActionRequest
+from phyai.models.cosmos3.requests_cosmos3_policy import (
+    Cosmos3ActionRequest,
+    Cosmos3RolloutResult,
+)
 from phyai.models.cosmos3.scheduler_cosmos3 import Cosmos3T2VScheduler
 from phyai.models.cosmos3.scheduler_cosmos3_policy import Cosmos3PolicyScheduler
+from phyai.models.cosmos3.prefix_cosmos3 import (
+    Cosmos3Prefix,
+    Cosmos3PreparePrefix,
+    Cosmos3UsePrefix,
+)
 from phyai.models.cosmos3.requests_staged_cosmos3 import (
     Cosmos3DecodeRequest,
     Cosmos3DenoiseRequest,
@@ -69,6 +77,10 @@ __all__ = [
     "Cosmos3SoundVAERunner",
     "Cosmos3T2VRequest",
     "Cosmos3ActionRequest",
+    "Cosmos3Prefix",
+    "Cosmos3PreparePrefix",
+    "Cosmos3UsePrefix",
+    "Cosmos3RolloutResult",
     "pixel_to_latent_shape",
     "Cosmos3VLMRequest",
     "Cosmos3EncodeRequest",

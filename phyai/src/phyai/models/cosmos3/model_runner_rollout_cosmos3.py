@@ -15,7 +15,10 @@ from phyai.models.cosmos3.model_runner_staged_cosmos3 import (
     Cosmos3DiTRunner,
     Cosmos3VLMRunner,
 )
-from phyai.models.cosmos3.sampler_unipc import UniPCMultistepSampler
+from phyai.models.cosmos3.sampler_unipc import (
+    UniPCMultistepSampler,
+    weighted_difference,
+)
 from phyai.runtime.model_runner import ModelRunner
 
 
@@ -31,7 +34,7 @@ class UniPCUpdate:
 @dataclass(frozen=True)
 class UniPCStep:
     sigma: torch.Tensor
-    predictor: UniPCUpdate
+    predictor: UniPCUpdate | None
     corrector: UniPCUpdate | None
 
 
@@ -73,7 +76,7 @@ def native_update_coefficients(
         rks.append((lambda_si - lambda_s0) / h)
     hh = -h
     h_phi_1 = torch.expm1(hh)
-    b_h = torch.expm1(hh)
+    b_h = h_phi_1
     if corrector and order > 1:
         all_rks = torch.stack([*rks, torch.tensor(1.0, device=scalar_device)]).to(
             device
@@ -121,6 +124,13 @@ def build_native_unipc_schedule(
     steps = []
     previous_order = 0
     for index in range(num_steps):
+        sigma = sampler.sigmas[index].to(
+            device="cpu" if framework_compat else device, dtype=dtype
+        )
+        # The final projection uses x0 directly, without log(0) or a corrector.
+        if index + 1 == num_steps:
+            steps.append(UniPCStep(sigma, None, None))
+            break
         corrector = (
             native_update_coefficients(
                 sampler,
@@ -144,15 +154,7 @@ def build_native_unipc_schedule(
             dtype=dtype,
             scalar_device=torch.device("cpu") if framework_compat else device,
         )
-        steps.append(
-            UniPCStep(
-                sampler.sigmas[index].to(
-                    device="cpu" if framework_compat else device, dtype=dtype
-                ),
-                predictor,
-                corrector,
-            )
-        )
+        steps.append(UniPCStep(sigma, predictor, corrector))
         previous_order = order
     return Cosmos3UniPCSchedule(sampler.timesteps, tuple(steps), framework_compat)
 
@@ -169,6 +171,10 @@ class Cosmos3UniPCState:
     def step(self, velocity: torch.Tensor, sample: torch.Tensor) -> torch.Tensor:
         coefficients = self.schedule.steps[self.index]
         converted = sample - coefficients.sigma * velocity
+        predictor = coefficients.predictor
+        if predictor is None:
+            self.index += 1
+            return converted.to(sample.dtype)
         m0 = self.outputs[-1]
         corrector = coefficients.corrector
         if corrector is not None:
@@ -176,11 +182,10 @@ class Cosmos3UniPCState:
                 (self.outputs[-offset - 2] - m0) / rk
                 for offset, rk in enumerate(corrector.rks)
             ]
-            stacked = torch.stack(differences, dim=1) if differences else None
             x_t = corrector.sigma_ratio * self.last_sample - corrector.alpha_phi * m0
             corr_res = (
-                torch.einsum("k,bkc...->bc...", corrector.rhos[:-1], stacked)
-                if stacked is not None
+                weighted_difference(corrector.rhos[:-1], differences)
+                if differences
                 else 0.0
             )
             delta = converted - m0
@@ -189,21 +194,74 @@ class Cosmos3UniPCState:
             ).to(sample.dtype)
         self.outputs = [self.outputs[-1], converted]
         self.last_sample = sample
-        predictor = coefficients.predictor
         differences = [
             (self.outputs[-offset - 2] - converted) / rk
             for offset, rk in enumerate(predictor.rks)
         ]
         x_t = predictor.sigma_ratio * sample - predictor.alpha_phi * converted
         if differences:
-            prediction = torch.einsum(
-                "k,bkc...->bc...", predictor.rhos, torch.stack(differences, dim=1)
-            )
+            prediction = weighted_difference(predictor.rhos, differences)
             x_t = x_t - predictor.alpha_b * prediction
         elif self.schedule.framework_compat:
             x_t = x_t - predictor.alpha_b * 0
         self.index += 1
         return x_t.to(sample.dtype)
+
+
+class PreparedUniPC:
+    """Use the standard sampler call signature with precomputed coefficients."""
+
+    def __init__(self, schedule: Cosmos3UniPCSchedule) -> None:
+        self.timesteps = schedule.timesteps
+        self.state = Cosmos3UniPCState(schedule)
+
+    def step(
+        self, velocity: torch.Tensor, timestep: torch.Tensor, sample: torch.Tensor
+    ) -> torch.Tensor:
+        # Like the original sampler, advance by step index, including repeated timesteps.
+        return self.state.step(velocity, sample)
+
+
+class UniPCFactory:
+    """Share a bounded schedule cache across streams, never their solver history."""
+
+    def __init__(self, *, flow_shift: float, use_karras_sigmas: bool, precompute: bool):
+        self.flow_shift = flow_shift
+        self.use_karras_sigmas = use_karras_sigmas
+        self.precompute = precompute
+        self.schedules: OrderedDict[tuple, Cosmos3UniPCSchedule] = OrderedDict()
+
+    def create(
+        self, steps: int, device: torch.device, dtype: torch.dtype
+    ) -> PreparedUniPC | UniPCMultistepSampler:
+        if steps < 1:
+            raise ValueError("UniPC requires at least one inference step")
+        if not self.precompute:
+            sampler = UniPCMultistepSampler(
+                flow_shift=self.flow_shift, use_karras_sigmas=self.use_karras_sigmas
+            )
+            sampler.set_timesteps(steps, device=device)
+            return sampler
+        key = (
+            steps,
+            device,
+            dtype,
+            torch.get_default_dtype(),
+            self.flow_shift,
+            self.use_karras_sigmas,
+        )
+        if key not in self.schedules:
+            self.schedules[key] = build_native_unipc_schedule(
+                num_steps=steps,
+                flow_shift=self.flow_shift,
+                use_karras_sigmas=self.use_karras_sigmas,
+                device=device,
+                dtype=dtype,
+            )
+            if len(self.schedules) > 2:
+                self.schedules.popitem(last=False)
+        self.schedules.move_to_end(key)
+        return PreparedUniPC(self.schedules[key])
 
 
 @dataclass(frozen=True)
@@ -367,6 +425,7 @@ class Cosmos3RolloutRunner(ModelRunner):
 
 
 __all__ = [
+    "UniPCFactory",
     "Cosmos3RolloutRunner",
     "Cosmos3RolloutPlan",
     "Cosmos3UniPCState",

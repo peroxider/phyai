@@ -26,6 +26,8 @@ from phyai.layers.rotary_embedding import InterleavedMRotaryEmbedding, rotate_ha
 from phyai.layers.attention.nocache.base import AttnCtx
 from phyai.layers.attention.nocache.layer import Attention
 from phyai.models.cosmos3.configuration_cosmos3 import Cosmos3Config
+from phyai.models.cosmos3.parallel_cosmos3 import Cosmos3Context, group_rank_size
+from phyai.parallel.sequence import SequenceShard
 from phyai_utils_tools.models.cosmos3.positions_cosmos3 import (
     compute_mrope_position_ids_vision as compute_mrope_position_ids_vision,
 )
@@ -186,14 +188,24 @@ class DomainAwareLinear(nn.Module):
             self.bias.hf_keys = [(f"{prefix}.bias.weight", None)]
             self.bias.weight_loader = replicated()
 
-    def forward(self, x: torch.Tensor, domain_id: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, domain_id: torch.Tensor | int) -> torch.Tensor:
         b = x.shape[0]
-        w = self.fc[domain_id].view(b, self.input_size, self.output_size)
-        bias = self.bias[domain_id]  # [B, out]
+        if isinstance(domain_id, int):
+            # All candidates share the same adapter. Keep a view of the live
+            # parameters so a weight update needs no adapter cache refresh.
+            w = self.fc[domain_id].view(1, self.input_size, self.output_size)
+            if b != 1:
+                w = w.expand(b, -1, -1)
+            bias = self.bias[domain_id]
+        else:
+            w = self.fc[domain_id].view(b, self.input_size, self.output_size)
+            bias = self.bias[domain_id]
+            if x.dim() == 3:
+                bias = bias.unsqueeze(1)
         if x.dim() == 2:  # [B, in]
             return torch.bmm(x.unsqueeze(1), w).squeeze(1) + bias
         # [B, T, in] -> [B, T, out]
-        return torch.bmm(x, w) + bias.unsqueeze(1)
+        return torch.bmm(x, w) + bias
 
 
 class Cosmos3CausalAttention(nn.Module):
@@ -305,7 +317,9 @@ class Cosmos3CrossAttention(nn.Module):
         super().__init__()
         self.head_dim = head_dim
         # Fused Q/K/V column-parallel projection (see Cosmos3CausalAttention).
+        use_sp = get_engine_config().parallel.dense.sequence_parallel
         self.qkv_proj = QKVParallelLinear(
+            sequence_parallel=use_sp,
             hidden_size=hidden_size,
             head_dim=head_dim,
             num_heads=num_attention_heads,
@@ -319,6 +333,7 @@ class Cosmos3CrossAttention(nn.Module):
         self.to_out = RowParallelLinear(
             num_attention_heads * head_dim,
             hidden_size,
+            sequence_parallel=use_sp,
             group="attention_tp",
             bias=False,
             input_is_parallel=True,
@@ -361,9 +376,14 @@ class Cosmos3CrossAttention(nn.Module):
         freqs_sin: torch.Tensor,
         attention_context: AttnCtx | None = None,
         attention_preparation: Cosmos3AttentionPreparation | None = None,
+        cp: Cosmos3Context | None = None,
+        sp: SequenceShard | None = None,
     ) -> torch.Tensor:
-        B, S_gen, _ = hidden_states.shape
         qkv, _ = self.qkv_proj(hidden_states)
+        if sp is not None:
+            # TP sequence collectives operate on dimension zero.
+            qkv = qkv[: sp.tokens].transpose(0, 1).contiguous()
+        B, S_gen, _ = qkv.shape
         q, k, v = qkv.split([self.q_size, self.k_size, self.v_size], dim=-1)
         q = q.view(B, S_gen, self.num_local_heads, self.head_dim)
         k = k.view(B, S_gen, self.num_local_kv_heads, self.head_dim)
@@ -376,10 +396,21 @@ class Cosmos3CrossAttention(nn.Module):
             k.view(B * S_gen, self.num_local_kv_heads, self.head_dim),
             preserve_3d_layout=True,
         ).view_as(k)
-        prepare_attention = attention_preparation or prepare_cosmos3_attention
-        q, k_all, v_all = prepare_attention(q, k, v, freqs_cos, freqs_sin, k_und, v_und)
-        out = self.attn(q, k_all, v_all, attention_context)  # [B, S_gen, H, D]
+        if cp is not None:
+            q, k = _apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
+            out = cp.attend(q, k, v, k_und, v_und)
+        else:
+            prepare_attention = attention_preparation or prepare_cosmos3_attention
+            q, k_all, v_all = prepare_attention(
+                q, k, v, freqs_cos, freqs_sin, k_und, v_und
+            )
+            out = self.attn(q, k_all, v_all, attention_context)
         out = out.reshape(B, S_gen, -1)
+        if sp is not None:
+            out = F.pad(
+                out.transpose(0, 1).contiguous(),
+                (0, 0, 0, 0, 0, sp.width * sp.size - sp.tokens),
+            )
         out, _ = self.to_out(out)
         return out
 
@@ -423,6 +454,8 @@ class Cosmos3UndDecoderLayer(nn.Module):
             prefix=f"{prefix}.post_attention_layernorm" if prefix else "",
         )
         self.mlp = DenseMLP(
+            # The prompt prefill remains replicated over sequence positions.
+            sequence_parallel=False,
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,
             activation="silu",
@@ -503,6 +536,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
         freqs_sin: torch.Tensor,
         attention_context: AttnCtx | None = None,
         attention_preparation: Cosmos3AttentionPreparation | None = None,
+        cp: Cosmos3Context | None = None,
+        sp: SequenceShard | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -514,6 +549,8 @@ class Cosmos3GenDecoderLayer(nn.Module):
             freqs_sin,
             attention_context,
             attention_preparation,
+            cp,
+            sp,
         )
         hidden_states = residual + hidden_states
         residual = hidden_states
@@ -585,6 +622,10 @@ class Cosmos3LanguageModel(nn.Module):
         return cached_kv
 
 
+RoPEPair = tuple[torch.Tensor, torch.Tensor]
+RoPECache = dict[tuple, tuple[RoPEPair, RoPEPair]]
+
+
 @dataclass
 class Cosmos3Condition:
     """Timestep-independent denoise condition: UND text K/V + GEN rope freqs."""
@@ -615,6 +656,9 @@ class Cosmos3Transformer(nn.Module):
         if device is None:
             device = get_engine_config().device.target
         self.config = config
+        self.cp_rank, self.cp_size = group_rank_size("attention_cp")
+        self.sequence_parallel = get_engine_config().parallel.dense.sequence_parallel
+        self.tp_rank, self.tp_size = group_rank_size("dense_tp")
         self.latent_patch_size = config.latent_patch_size
         self.latent_channel_size = config.latent_channel
         self.timestep_scale = config.timestep_scale
@@ -759,7 +803,8 @@ class Cosmos3Transformer(nn.Module):
 
     def _compute_rope_freqs(
         self,
-        text_mask: torch.Tensor,
+        text_shape: tuple[int, int],
+        real_len: int,
         t: int,
         hp: int,
         wp: int,
@@ -781,78 +826,71 @@ class Cosmos3Transformer(nn.Module):
         modulated by ``sound_fps``) is appended after the video/action positions
         (the sound packing convention).
         """
-        B = text_mask.shape[0]
-        s_text = text_mask.shape[1]
-        text_lengths = text_mask.sum(dim=1).long()
+        batch, s_text = text_shape
         effective_fps = fps if fps is not None and t > 1 else None
         effective_sfps = sound_fps if sound_fps is not None and sound_len > 1 else None
 
-        text_pos_list = []
-        gen_pos_list = []
-        for b in range(B):
-            real_len = int(text_lengths[b].item())
-            t_pos, t_offset = compute_mrope_position_ids_text(
-                real_len, temporal_offset=0
+        # All rows have the same real prompt length and media grid.
+        t_pos, t_offset = compute_mrope_position_ids_text(real_len, temporal_offset=0)
+        media_temporal_offset = t_offset + self.temporal_modality_margin
+        v_pos, _ = compute_mrope_position_ids_vision(
+            t,
+            hp,
+            wp,
+            temporal_offset=media_temporal_offset,
+            fps=effective_fps,
+            base_fps=self.base_fps,
+            temporal_compression_factor=self.temporal_compression_factor,
+            enable_fps_modulation=self.enable_fps_modulation,
+        )
+        if real_len < s_text:
+            t_pos = torch.cat(
+                [t_pos, torch.zeros(3, s_text - real_len, dtype=t_pos.dtype)], dim=1
             )
-            media_temporal_offset = t_offset + self.temporal_modality_margin
-            v_pos, _ = compute_mrope_position_ids_vision(
-                t,
-                hp,
-                wp,
+        if action_len > 0:
+            a_pos, _ = compute_mrope_position_ids_vision(
+                action_len,
+                1,
+                1,
                 temporal_offset=media_temporal_offset,
                 fps=effective_fps,
                 base_fps=self.base_fps,
-                temporal_compression_factor=self.temporal_compression_factor,
+                temporal_compression_factor=1,
+                # Action runs at frame rate (tcf=1) but its fps modulation is
+                # normalized against the VIDEO temporal compression factor, so
+                # action and video share a comparable temporal coordinate.
+                # Omitting base_temporal_compression_factor here would scale the
+                # action temporal positions by ``temporal_compression_factor``.
+                base_temporal_compression_factor=self.temporal_compression_factor,
                 enable_fps_modulation=self.enable_fps_modulation,
+                start_frame_offset=1,
             )
-            if real_len < s_text:
-                t_pos = torch.cat(
-                    [t_pos, torch.zeros(3, s_text - real_len, dtype=t_pos.dtype)], dim=1
-                )
-            text_pos_list.append(t_pos)
-            if action_len > 0:
-                a_pos, _ = compute_mrope_position_ids_vision(
-                    action_len,
-                    1,
-                    1,
-                    temporal_offset=media_temporal_offset,
-                    fps=effective_fps,
-                    base_fps=self.base_fps,
-                    temporal_compression_factor=1,
-                    # Action runs at frame rate (tcf=1) but its fps modulation is
-                    # normalized against the VIDEO temporal compression factor, so
-                    # action and video share a comparable temporal coordinate.
-                    # Omitting base_temporal_compression_factor here would scale the
-                    # action temporal positions by ``temporal_compression_factor``.
-                    base_temporal_compression_factor=self.temporal_compression_factor,
-                    enable_fps_modulation=self.enable_fps_modulation,
-                    start_frame_offset=1,
-                )
-                v_pos = torch.cat([v_pos, a_pos.to(v_pos.dtype)], dim=1)
-            if sound_len > 0:
-                s_pos, _ = compute_mrope_position_ids_vision(
-                    sound_len,
-                    1,
-                    1,
-                    temporal_offset=media_temporal_offset,
-                    fps=effective_sfps,
-                    base_fps=self.base_fps,
-                    temporal_compression_factor=1,
-                    enable_fps_modulation=self.enable_fps_modulation,
-                    start_frame_offset=0,
-                )
-                v_pos = torch.cat([v_pos, s_pos.to(v_pos.dtype)], dim=1)
-            gen_pos_list.append(v_pos)
-
-        text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, B, S_text]
-        gen_pos_ids = torch.stack(gen_pos_list, dim=1).to(device)  # [3, B, S_gen]
+            v_pos = torch.cat([v_pos, a_pos.to(v_pos.dtype)], dim=1)
+        if sound_len > 0:
+            s_pos, _ = compute_mrope_position_ids_vision(
+                sound_len,
+                1,
+                1,
+                temporal_offset=media_temporal_offset,
+                fps=effective_sfps,
+                base_fps=self.base_fps,
+                temporal_compression_factor=1,
+                enable_fps_modulation=self.enable_fps_modulation,
+                start_frame_offset=0,
+            )
+            v_pos = torch.cat([v_pos, s_pos.to(v_pos.dtype)], dim=1)
 
         rope = self.language_model.rotary_emb
-        cos_und, sin_und = rope.get_cos_sin(text_pos_ids)
-        cos_gen, sin_gen = rope.get_cos_sin(gen_pos_ids)
-        freqs_und = (cos_und.unsqueeze(2).to(dtype), sin_und.unsqueeze(2).to(dtype))
-        freqs_gen = (cos_gen.unsqueeze(2).to(dtype), sin_gen.unsqueeze(2).to(dtype))
-        return freqs_und, freqs_gen
+
+        def frequencies(positions):
+            cos, sin = rope.get_cos_sin(positions.unsqueeze(1).to(device))
+
+            def rows(x):
+                return x.unsqueeze(2).to(dtype).expand(batch, -1, -1, -1).contiguous()
+
+            return rows(cos), rows(sin)
+
+        return frequencies(t_pos), frequencies(v_pos)
 
     @staticmethod
     def _gate_timestep(
@@ -866,10 +904,10 @@ class Cosmos3Transformer(nn.Module):
         """
         if mask is None:
             return time_embed.unsqueeze(1)
-        gate = (
-            mask.to(time_embed.dtype).repeat_interleave(per_frame, dim=1).unsqueeze(-1)
-        )
-        return time_embed.unsqueeze(1) * gate
+        gate = mask.to(time_embed.dtype)
+        if per_frame != 1:
+            gate = gate.repeat_interleave(per_frame, dim=1)
+        return time_embed.unsqueeze(1) * gate.unsqueeze(-1)
 
     def encode_condition(
         self,
@@ -881,6 +919,7 @@ class Cosmos3Transformer(nn.Module):
         action_len: int = 0,
         sound_len: int = 0,
         sound_fps: float | None = None,
+        rope_cache: RoPECache | None = None,
     ) -> Cosmos3Condition:
         """Encode the timestep-independent denoise condition for one prompt.
 
@@ -897,25 +936,42 @@ class Cosmos3Transformer(nn.Module):
         """
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
-        text_lengths = text_mask.sum(dim=1)
-        max_real_len = int(text_lengths.max().item())
-        if int(text_lengths.min().item()) != max_real_len:
+        if (
+            text_ids.ndim != 2
+            or text_ids.shape != text_mask.shape
+            or text_ids.shape[0] == 0
+        ):
+            raise ValueError("Expected matching nonempty prompt batches")
+        text_lengths = text_mask.sum(dim=1).tolist()
+        max_real_len = int(text_lengths[0])
+        if any(length != max_real_len for length in text_lengths):
             raise ValueError(
                 "Cosmos3 requires identical real text lengths within a batch."
             )
         dtype = next(self.parameters()).dtype
-        freqs_und, freqs_gen = self._compute_rope_freqs(
-            text_mask,
+        # Different prompts can share the position grid, never their text K/V.
+        grid = (
+            tuple(text_mask.shape),
+            max_real_len,
             t,
             hp,
             wp,
             fps,
             text_ids.device,
             dtype,
-            action_len=action_len,
-            sound_len=sound_len,
-            sound_fps=sound_fps,
+            action_len,
+            sound_len,
+            sound_fps,
         )
+        key = (self.config, grid)
+        frequencies = None if rope_cache is None else rope_cache.get(key)
+        if frequencies is None:
+            frequencies = self._compute_rope_freqs(*grid)
+            if rope_cache is not None:
+                # One entry bounds retention even for streams of different shapes.
+                rope_cache.clear()
+                rope_cache[key] = frequencies
+        freqs_und, freqs_gen = frequencies
         cached_kv_full = self.language_model(text_ids, freqs_und)
         cached_kv = [
             (k[:, :max_real_len], v[:, :max_real_len]) for k, v in cached_kv_full
@@ -934,9 +990,10 @@ class Cosmos3Transformer(nn.Module):
         timestep: torch.Tensor,
         condition: Cosmos3Condition,
         *,
+        time_embedding: torch.Tensor | None = None,
         noisy_frame_mask: torch.Tensor | None = None,
         action_latents: torch.Tensor | None = None,
-        action_domain_id: torch.Tensor | None = None,
+        action_domain_id: torch.Tensor | int | None = None,
         action_noisy_mask: torch.Tensor | None = None,
         sound_latents: torch.Tensor | None = None,
         sound_noisy_mask: torch.Tensor | None = None,
@@ -959,7 +1016,7 @@ class Cosmos3Transformer(nn.Module):
                 (policy / dynamics). When given, action tokens are packed after the
                 video tokens and a ``(video_velocity, action_velocity)`` pair is
                 returned; ``condition.action_len`` must equal ``chunk``.
-            action_domain_id: ``[B]`` embodiment domain id for the action adapters.
+            action_domain_id: shared embodiment ID or ``[B]`` per-sample IDs.
             action_noisy_mask: optional ``[B, chunk]`` (1=noised/0=clean) action mask.
             sound_latents: optional ``[B, T_sound, sound_dim]`` token-major sound
                 latents (T2VS / I2VS). When given, sound tokens are packed after the
@@ -977,12 +1034,40 @@ class Cosmos3Transformer(nn.Module):
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
 
         # Patchify + project + additive timestep embedding (video tokens).
-        hidden_video, _ = self.proj_in(self.patchify(hidden_states, t, h, w))
-        time_embed = self.time_embedder(timestep * self.timestep_scale)
+        patches = self.patchify(hidden_states, t, h, w)
+        freqs_cos, freqs_sin = condition.freqs_gen
+        cp = None
+        tokens_per_frame = hp * wp
+        if self.cp_size > 1:
+            shard = SequenceShard(
+                patches.shape[1], self.cp_rank, self.cp_size, "attention_cp"
+            )
+            cp = Cosmos3Context(
+                shard,
+                patches.shape[0],
+                condition.action_len + condition.sound_len,
+                condition.cached_kv[0][0].shape[1],
+                patches.device,
+            )
+            patches = shard.split(patches)
+            freqs_cos, freqs_sin = shard.split(freqs_cos), shard.split(freqs_sin)
+            if noisy_frame_mask is not None:
+                noisy_frame_mask = shard.split(
+                    noisy_frame_mask.repeat_interleave(tokens_per_frame, dim=1)
+                )
+                tokens_per_frame = 1
+        hidden_video, _ = self.proj_in(patches)
+        time_embed = time_embedding
+        if time_embed is None:
+            time_embed = self.time_embedder(timestep * self.timestep_scale)
         time_embed = time_embed.to(hidden_video.dtype)
-        hidden_gen = hidden_video + self._gate_timestep(
-            time_embed, noisy_frame_mask, hp * wp
-        )
+        # Broadcast one embedding per frame across its spatial tokens.
+        delta = self._gate_timestep(time_embed, noisy_frame_mask, 1)
+        if noisy_frame_mask is not None and tokens_per_frame > 1:
+            by_frame = hidden_video.unflatten(1, (t, tokens_per_frame))
+            hidden_gen = (by_frame + delta.unsqueeze(2)).flatten(1, 2)
+        else:
+            hidden_gen = hidden_video + delta
         s_video = hidden_gen.shape[1]
 
         # Action stream (policy / forward- & inverse-dynamics): domain-aware
@@ -1018,7 +1103,12 @@ class Cosmos3Transformer(nn.Module):
             hidden_gen = torch.cat([hidden_gen, sound_tok], dim=1)
 
         # GEN pathway: cross-attend to the precomputed UND K/V at the GEN positions.
-        freqs_cos, freqs_sin = condition.freqs_gen
+        sp = None
+        if self.sequence_parallel:
+            sp = SequenceShard(
+                hidden_gen.shape[1], self.tp_rank, self.tp_size, "dense_tp"
+            )
+            hidden_gen = sp.split(hidden_gen).transpose(0, 1).contiguous()
         for index, (layer, (k_und, v_und)) in enumerate(
             zip(self.gen_layers, condition.cached_kv, strict=True)
         ):
@@ -1035,10 +1125,16 @@ class Cosmos3Transformer(nn.Module):
                 freqs_sin,
                 context,
                 condition.attention_preparation,
+                cp,
+                sp,
             )
 
         hidden_gen = self.norm_moe_gen(hidden_gen)
+        if sp is not None:
+            hidden_gen = sp.gather(hidden_gen.transpose(0, 1))
         video_out, _ = self.proj_out(hidden_gen[:, :s_video])
+        if cp is not None:
+            video_out = cp.shard.gather(video_out)
         video_vel = self.unpatchify(video_out, t, h, w)
         if action_latents is not None:
             action_vel = self.action_proj_out(hidden_gen[:, s_video:], action_domain_id)

@@ -18,10 +18,14 @@ class Cosmos3VAERunner(ModelRunner):
         *,
         device: torch.device | str,
         dtype: torch.dtype,
+        stream_decode: bool = False,
+        batch_decode: bool = False,
     ) -> None:
         self.vae = vae
         self.device = torch.device(device)
         self.dtype = dtype
+        self.stream_decode = stream_decode
+        self.batch_decode = batch_decode
 
     def setup(self) -> None:
         """No-op: the WAN VAE has no warmup / graph capture."""
@@ -31,15 +35,15 @@ class Cosmos3VAERunner(ModelRunner):
     def decode(self, latents: torch.Tensor) -> torch.Tensor:
         """Latents ``[B, z, t, h, w]`` -> pixels ``[B, 3, T, H, W]`` in ``[-1, 1]``.
 
-        When the replica's ``world`` group has more than one rank, the WAN VAE
-        is replicated and the latent is identical across ranks, so the decode
-        payload is split spatially across all of them
-        (:meth:`Cosmos3WanVAE.decode_parallel`) and the blended frame is identical
-        on every rank. At combined parallel size 1 this is the byte-identical
-        single-card :meth:`Cosmos3WanVAE.decode`.
+        By default ranks decode overlapping spatial tiles. Batch decoding
+        keeps each clip intact and gathers clips in their original order.
         """
         x = latents.to(self.device, self.dtype)
+        if self.stream_decode:
+            return self.vae.decode_streamed(x, batch_parallel=self.batch_decode)
         if self._decode_parallel_size() > 1:
+            if self.batch_decode:
+                return self.vae.decode_batch_parallel(x)
             return self.vae.decode_parallel(x)
         return self.vae.decode(x)
 

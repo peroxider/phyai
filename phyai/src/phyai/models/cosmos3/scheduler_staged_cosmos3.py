@@ -10,6 +10,7 @@ from typing import TypeVar
 import numpy as np
 import torch
 
+from phyai.runtime.noise import NoiseBatch
 from phyai.device import supports_graph
 from phyai.models.cosmos3.modeling_cosmos3 import Cosmos3Transformer
 from phyai.models.cosmos3.model_runner_staged_cosmos3 import (
@@ -382,7 +383,22 @@ class Cosmos3StagedScheduler(Scheduler):
         sizes = tuple(x[0].numel() for x in clean)
         clean_flat = torch.cat([x.reshape(batch, -1) for x in clean], dim=1)
         noisy = torch.cat([x.reshape(batch, -1) for x in noise_masks], dim=1)
-        if self.framework_compat:
+        planned = None
+        if request.noise_plan is not None:
+            planned = NoiseBatch(request.noise_plan, request.seed, batch)
+            parts = [
+                torch.from_numpy(
+                    planned.normal(
+                        f"video:{i}" if i < len(vision) else "action",
+                        tuple(x.shape[1:]),
+                    )
+                ).reshape(batch, -1)
+                for i, x in enumerate(clean)
+            ]
+            latent = torch.where(
+                noisy, torch.cat(parts, dim=1).to(self.device), clean_flat
+            )
+        elif self.framework_compat:
             # The framework restarts NumPy's CPU RNG for every visual/action
             # item, then flattens complete CTHW or action tensors in that order.
             noise = torch.cat(
@@ -412,6 +428,39 @@ class Cosmos3StagedScheduler(Scheduler):
                 ),
                 clean_flat,
             )
+
+        graph_enabled = (
+            batch == 1 and supports_graph(self.device) and self.dit.use_cuda_graph
+        )
+
+        def finish(result: dict[str, object]) -> dict[str, object]:
+            if planned is not None:
+                result["receipt"] = planned.receipt(
+                    solver={
+                        "name": "UniPC",
+                        "steps": request.num_inference_steps,
+                        "flow_shift": self.flow_shift,
+                        "use_karras_sigmas": self.use_karras_sigmas,
+                    },
+                    dtype=str(self.dtype),
+                    device=str(self.device),
+                    mode="staged",
+                    domain_id=request.domain_id,
+                    framework_compat=self.framework_compat,
+                )
+                result["receipt"]["graph_bucket"] = (
+                    {
+                        "scope": "rollout" if self.use_rollout_graph else "dit",
+                        "shapes": [list(shape) for shape in shapes],
+                        "text_tokens": self.vlm.cached_kv[0][0].shape[1],
+                        "steps": request.num_inference_steps,
+                        "dtype": str(self.dtype),
+                    }
+                    if graph_enabled
+                    else None
+                )
+            return result
+
         roles = (
             None
             if request.video_role_embeddings is None
@@ -419,13 +468,8 @@ class Cosmos3StagedScheduler(Scheduler):
                 x.to(self.device, self.dtype) for x in request.video_role_embeddings
             )
         )
-        if (
-            self.use_rollout_graph
-            and self.dit.use_cuda_graph
-            and batch == 1
-            and supports_graph(self.device)
-        ):
-            return self.sample_rollout(
+        if self.use_rollout_graph and graph_enabled:
+            result = self.sample_rollout(
                 request,
                 latent,
                 clean_flat,
@@ -437,6 +481,7 @@ class Cosmos3StagedScheduler(Scheduler):
                 roles,
                 fixed_action,
             )
+            return finish(result)
         freqs = self.vlm.frequencies(request.gen_position_ids.to(self.device))
         self.dit.prepare(
             self.vlm.cached_kv,
@@ -507,7 +552,7 @@ class Cosmos3StagedScheduler(Scheduler):
         result: dict[str, object] = {"vision": streams[: len(vision)]}
         if request.action is not None:
             result["action"] = fixed_action if fixed_action is not None else streams[-1]
-        return result
+        return finish(result)
 
     def sample_rollout(
         self,

@@ -34,6 +34,15 @@ def resolve_use_karras_sigmas(value: bool | None, ckpt: str | Path) -> bool:
     return True
 
 
+def weighted_difference(
+    weights: torch.Tensor, differences: list[torch.Tensor]
+) -> torch.Tensor:
+    """Order two has one history term. Keep the weight vector for dtype promotion."""
+    if len(differences) == 1:
+        return weights * differences[0]
+    return torch.einsum("k,bkc...->bc...", weights, torch.stack(differences, dim=1))
+
+
 class UniPCMultistepSampler:
     """Order-2 UniPC (bh2) for flow-prediction / predict-x0 sampling.
 
@@ -169,33 +178,22 @@ class UniPCMultistepSampler:
         lambda_s0 = torch.log(alpha_s0) - torch.log(sigma_s0)
         h = lambda_t - lambda_s0
 
-        rks: list = []
         d1s: list = []
         for i in range(1, order):
             mi = self.model_outputs[-(i + 1)]
             a_si, s_si = self._alpha_sigma(self.sigmas[si - i].to(device))
             lambda_si = torch.log(a_si) - torch.log(s_si)
             rk = (lambda_si - lambda_s0) / h
-            rks.append(rk)
             d1s.append((mi - m0) / rk)
-        rks.append(torch.tensor(1.0, device=device))
-        rks = torch.stack(rks).to(device)
 
         hh = -h  # predict_x0
         h_phi_1 = torch.expm1(hh)
-        b_h = torch.expm1(hh)  # bh2
-
-        if d1s:
-            d1s_t = torch.stack(d1s, dim=1)
-            # order==2 shortcut (no linear solve).
-            rhos_p = torch.tensor([0.5], dtype=dtype, device=device)
-        else:
-            d1s_t = None
 
         x_t = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
-        if d1s_t is not None:
-            pred_res = torch.einsum("k,bkc...->bc...", rhos_p, d1s_t)
-            x_t = x_t - alpha_t * b_h * pred_res
+        if d1s:
+            rhos_p = torch.tensor([0.5], dtype=dtype, device=device)
+            pred_res = weighted_difference(rhos_p, d1s)
+            x_t = x_t - alpha_t * h_phi_1 * pred_res
         return x_t.to(dtype)
 
     def _c_update(
@@ -226,39 +224,30 @@ class UniPCMultistepSampler:
             rk = (lambda_si - lambda_s0) / h
             rks.append(rk)
             d1s.append((mi - m0) / rk)
-        rks.append(torch.tensor(1.0, device=device))
-        rks = torch.stack(rks).to(device)
-
         hh = -h
         h_phi_1 = torch.expm1(hh)
-        h_phi_k = h_phi_1 / hh - 1
-        b_h = torch.expm1(hh)  # bh2
-
-        r_rows: list = []
-        b_rows: list = []
-        factorial_i = 1
-        for i in range(1, order + 1):
-            r_rows.append(torch.pow(rks, i - 1))
-            b_rows.append(h_phi_k * factorial_i / b_h)
-            factorial_i *= i + 1
-            h_phi_k = h_phi_k / hh - 1.0 / factorial_i
-        r_mat = torch.stack(r_rows)
-        b_vec = torch.stack(b_rows).to(device)
-
-        d1s_t = torch.stack(d1s, dim=1) if d1s else None
         if order == 1:
             rhos_c = torch.tensor([0.5], dtype=dtype, device=device)
         else:
+            rks.append(torch.tensor(1.0, device=device))
+            rks = torch.stack(rks).to(device)
+            h_phi_k = h_phi_1 / hh - 1
+            r_rows: list = []
+            b_rows: list = []
+            factorial_i = 1
+            for i in range(1, order + 1):
+                r_rows.append(torch.pow(rks, i - 1))
+                b_rows.append(h_phi_k * factorial_i / h_phi_1)
+                factorial_i *= i + 1
+                h_phi_k = h_phi_k / hh - 1.0 / factorial_i
+            r_mat = torch.stack(r_rows)
+            b_vec = torch.stack(b_rows).to(device)
             rhos_c = torch.linalg.solve(r_mat, b_vec).to(device=device, dtype=dtype)
 
         x_t = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
-        corr_res = (
-            torch.einsum("k,bkc...->bc...", rhos_c[:-1], d1s_t)
-            if d1s_t is not None
-            else 0.0
-        )
+        corr_res = weighted_difference(rhos_c[:-1], d1s) if d1s else 0.0
         d1_t = this_model_output - m0
-        x_t = x_t - alpha_t * b_h * (corr_res + rhos_c[-1] * d1_t)
+        x_t = x_t - alpha_t * h_phi_1 * (corr_res + rhos_c[-1] * d1_t)
         return x_t.to(dtype)
 
     def step(
@@ -272,6 +261,11 @@ class UniPCMultistepSampler:
 
         use_corrector = self._step_index > 0 and self.last_sample is not None
         m_convert = self.convert_model_output(model_output, sample=sample)
+        # At sigma=0 the predictor is exactly x0. The log-SNR is infinite
+        # and the second-order divided difference would divide by zero.
+        if self._step_index + 1 == self.num_inference_steps:
+            self._step_index += 1
+            return m_convert.to(sample.dtype)
         if use_corrector:
             sample = self._c_update(
                 this_model_output=m_convert,

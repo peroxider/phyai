@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from phyai.runtime.noise import NoiseBatch
 import phyai.parallel as P
 from phyai.utils import get_logger
 from phyai.utils.profile import event_scope
@@ -12,10 +13,10 @@ from phyai.runtime.schedule import Scheduler
 from phyai.models.cosmos3.vae_wan import Cosmos3WanVAE
 from phyai.models.cosmos3.guidance import combine_cfg
 from phyai.models.cosmos3.avae_sound import Cosmos3AVAESoundDecoder
-from phyai.models.cosmos3.sampler_unipc import UniPCMultistepSampler
+from phyai.models.cosmos3.model_runner_rollout_cosmos3 import UniPCFactory
 from phyai.models.cosmos3.modeling_cosmos3 import Cosmos3Transformer
 from phyai.models.cosmos3.parallel_cosmos3 import group_rank_size
-from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest
+from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest, clean_frame_index
 from phyai.models.cosmos3.model_runner_cosmos3 import Cosmos3T2VRunner
 from phyai.models.cosmos3.model_runner_vae_cosmos3 import (
     Cosmos3VAERunner,
@@ -38,6 +39,9 @@ class Cosmos3T2VScheduler(Scheduler):
         flow_shift: float = 10.0,
         use_karras_sigmas: bool = False,
         use_cuda_graph: bool = False,
+        precompute_unipc: bool = False,
+        stream_vae_decode: bool = False,
+        batch_vae_decode: bool = False,
         torch_compile: bool = False,
         compile_kwargs: dict | None = None,
     ) -> None:
@@ -49,6 +53,11 @@ class Cosmos3T2VScheduler(Scheduler):
         self.device = torch.device(device)
         self.dtype = next(transformer.parameters()).dtype
         self.latent_channel = transformer.latent_channel_size
+        self.unipc_factory = UniPCFactory(
+            flow_shift=flow_shift,
+            use_karras_sigmas=use_karras_sigmas,
+            precompute=precompute_unipc,
+        )
         self._flow_shift = flow_shift
         self._use_karras_sigmas = bool(use_karras_sigmas)
         self.tp_rank, self.tp_size = group_rank_size("dense_tp")
@@ -67,7 +76,13 @@ class Cosmos3T2VScheduler(Scheduler):
         )
         # The VAE runners auto-route to the TP spatial-tile decode when tp_size > 1.
         self.vae_runner = (
-            Cosmos3VAERunner(vae, device=self.device, dtype=self.dtype)
+            Cosmos3VAERunner(
+                vae,
+                device=self.device,
+                dtype=self.dtype,
+                stream_decode=stream_vae_decode,
+                batch_decode=batch_vae_decode,
+            )
             if vae is not None
             else None
         )
@@ -76,7 +91,7 @@ class Cosmos3T2VScheduler(Scheduler):
             if avae is not None
             else None
         )
-        self.unipc: UniPCMultistepSampler | None = None
+        self._ready = False
 
     def setup(self) -> None:
         """Prepare the model runners and UniPC sampler."""
@@ -85,9 +100,7 @@ class Cosmos3T2VScheduler(Scheduler):
             self.vae_runner.setup()
         if self.sound_runner is not None:
             self.sound_runner.setup()
-        self.unipc = UniPCMultistepSampler(
-            flow_shift=self._flow_shift, use_karras_sigmas=self._use_karras_sigmas
-        )
+        self._ready = True
         logger.info_rank0(
             "Cosmos3 video scheduler ready (UniPC, tp=%d, cfg=%d).",
             self.tp_size,
@@ -95,79 +108,137 @@ class Cosmos3T2VScheduler(Scheduler):
         )
 
     def close(self) -> None:
+        self.unipc_factory.schedules.clear()
         self.runner.close()
         if self.vae_runner is not None:
             self.vae_runner.close()
         if self.sound_runner is not None:
             self.sound_runner.close()
-        self.unipc = None
+        self._ready = False
 
     @torch.no_grad()
-    def step(
-        self, request: Cosmos3T2VRequest
-    ) -> torch.Tensor | dict[str, torch.Tensor]:
+    def step(self, request: Cosmos3T2VRequest) -> torch.Tensor | dict[str, object]:
         """Run the full denoise loop (T2V/I2V, or T2AV/I2AV when audio is requested).
 
-        Identical to the single-card scheduler's loop: every rank seeds the same
-        ``np.random.RandomState(seed)`` noise and steps the same deterministic
-        UniPC solver over the TP-sharded transformer, so the latent is bit-identical
-        across ranks. Returns the video latents ``[1, C, t, h, w]`` (or the
-        ``{"video", "sound"}`` dict for T2AV) on every rank.
+        By default each rank uses the reference NumPy RandomState sequence.
+        A noise plan selects independent per-case streams and adds a receipt
+        to the output dictionary.
         """
-        if self.unipc is None:
+        if not self._ready:
             raise RuntimeError("call setup() before step().")
         dev, dt = self.device, self.dtype
         t_lat, h_lat, w_lat = request.video_shape
         with_sound = request.sound_frames is not None
+        batch = request.text_ids.shape[0]
 
+        request.validate_initial_noise()
         seed = int(request.seed)
-        if request.noise is not None:
-            video = request.noise.to(dev, dt)
+        noise = None
+        if request.noise_plan is not None:
+            if request.noise is not None:
+                raise ValueError("noise and noise_plan are mutually exclusive")
+            noise = NoiseBatch(request.noise_plan, seed, batch)
+            samples = request.initial_video_noise
+            video = torch.from_numpy(
+                noise.normal(
+                    "video:0",
+                    (self.latent_channel, t_lat, h_lat, w_lat),
+                    samples=None if samples is None else samples.detach().numpy(),
+                )
+            ).to(dev, dt)
+        elif request.noise is not None:
+            video = request.noise.to(dev, dt, copy=True)
         else:
             video = torch.from_numpy(
                 np.random.RandomState(seed)
-                .standard_normal((1, self.latent_channel, t_lat, h_lat, w_lat))
+                .standard_normal((batch, self.latent_channel, t_lat, h_lat, w_lat))
                 .astype("float32")
             ).to(dev, dt)
         sound = None
-        if with_sound:
+        if noise is not None and with_sound:
+            samples = request.initial_sound_noise
+            sound = (
+                torch.from_numpy(
+                    noise.normal(
+                        "sound",
+                        (request.sound_dim, request.sound_frames),
+                        samples=None if samples is None else samples.detach().numpy(),
+                    )
+                )
+                .to(dev, dt)
+                .transpose(1, 2)
+                .contiguous()
+            )
+        elif with_sound:
             sound = (
                 torch.from_numpy(
                     np.random.RandomState(seed)
-                    .standard_normal((request.sound_dim, request.sound_frames))
+                    .standard_normal((batch, request.sound_dim, request.sound_frames))
                     .astype("float32")
                 )
                 .to(dev, dt)
-                .transpose(0, 1)
-                .unsqueeze(0)
+                .transpose(1, 2)
                 .contiguous()
             )
 
-        cond_idx = list(request.cond_frame_indexes)
-        cond_latents = None
+        def finish(
+            video: torch.Tensor, sound: torch.Tensor | None
+        ) -> torch.Tensor | dict[str, object]:
+            if noise is None and sound is None:
+                return video
+            result: dict[str, object] = {"video": video}
+            if sound is not None:
+                result["sound"] = sound.transpose(1, 2).contiguous()
+            if noise is not None:
+                result["receipt"] = noise.receipt(
+                    solver={
+                        "name": "UniPC",
+                        "precomputed": self.unipc_factory.precompute,
+                        "steps": request.num_inference_steps,
+                        "flow_shift": self._flow_shift,
+                        "use_karras_sigmas": self._use_karras_sigmas,
+                    },
+                    dtype=str(dt),
+                    guidance_scale=request.guidance_scale,
+                    device=str(dev),
+                    mode="generation",
+                    fps=request.fps,
+                )
+            return result
+
+        clean_values = None
         noisy_frame_mask = None
-        if request.cond_latents is not None and cond_idx:
+        if request.cond_latents is not None and request.cond_frame_indexes:
             cond_latents = request.cond_latents.to(dev, dt)
-            video[:, :, cond_idx] = cond_latents[:, :, cond_idx]
-            noisy_frame_mask = torch.ones(1, t_lat, dtype=torch.bool, device=dev)
+            cond_idx = clean_frame_index(
+                list(request.cond_frame_indexes), video, cond_latents
+            )
+            clean_values = cond_latents[:, :, cond_idx]
+            video[:, :, cond_idx] = clean_values
+            noisy_frame_mask = torch.ones(batch, t_lat, dtype=torch.bool, device=dev)
             noisy_frame_mask[:, cond_idx] = False
 
-        text_ids = request.text_ids.to(dev)
-        text_mask = request.text_mask.to(dev)
-        neg_ids = request.neg_text_ids.to(dev)
-        neg_mask = request.neg_text_mask.to(dev)
+        text_ids = request.text_ids
+        text_mask = request.text_mask
+        neg_ids = request.neg_text_ids
+        neg_mask = request.neg_text_mask
         do_cfg = request.guidance_scale > 1.0
         sound_fps = request.sound_latent_fps if with_sound else None
 
-        self.unipc.set_timesteps(request.num_inference_steps, device=dev)
-        uni_s = None
-        if with_sound:
-            uni_s = UniPCMultistepSampler(
-                flow_shift=self._flow_shift, use_karras_sigmas=self._use_karras_sigmas
-            )
-            uni_s.set_timesteps(request.num_inference_steps, device=dev)
+        uni_v = self.unipc_factory.create(request.num_inference_steps, dev, dt)
+        uni_s = (
+            self.unipc_factory.create(request.num_inference_steps, dev, dt)
+            if with_sound
+            else None
+        )
 
         self.runner.reset()
+        time_embeddings = (
+            self.runner.prepare_times(uni_v.timesteps, batch, dt)
+            if self.unipc_factory.precompute
+            else None
+        )
+        time_values = uni_v.timesteps.to(device=dev, dtype=dt)
         scope = "cosmos3.t2av_denoise_loop" if with_sound else "cosmos3.denoise_loop"
 
         # CFG-parallel: the cond / uncond branches run concurrently on the two
@@ -188,12 +259,15 @@ class Cosmos3T2VScheduler(Scheduler):
             else:
                 br_ids, br_mask, branch = neg_ids, neg_mask, "uncond"
             with event_scope(scope):
-                for timestep in self.unipc.timesteps:
-                    tval = timestep.to(dev).reshape(1).to(dt)
+                for step_index, timestep in enumerate(uni_v.timesteps):
+                    tval = time_values[step_index].expand(batch)
                     out = self.runner.forward(
                         branch,
                         video,
                         tval,
+                        time_embedding=None
+                        if time_embeddings is None
+                        else time_embeddings[step_index],
                         text_ids=br_ids,
                         text_mask=br_mask,
                         video_shape=request.video_shape,
@@ -211,23 +285,24 @@ class Cosmos3T2VScheduler(Scheduler):
                         s_vel = combine_cfg(
                             s_pair[0], s_pair[1], request.guidance_scale
                         )
-                    video = self.unipc.step(v_vel, timestep, video)
+                    video = uni_v.step(v_vel, timestep, video)
                     if with_sound:
                         sound = uni_s.step(s_vel, timestep, sound)
-                    if cond_latents is not None:
-                        video[:, :, cond_idx] = cond_latents[:, :, cond_idx]
-            if with_sound:
-                return {"video": video, "sound": sound.transpose(1, 2).contiguous()}
-            return video
+                    if clean_values is not None:
+                        video[:, :, cond_idx] = clean_values
+            return finish(video, sound)
 
         # No cfg parallel below:
         with event_scope(scope):
-            for timestep in self.unipc.timesteps:
-                tval = timestep.to(dev).reshape(1).to(dt)
+            for step_index, timestep in enumerate(uni_v.timesteps):
+                tval = time_values[step_index].expand(batch)
                 out_c = self.runner.forward(
                     "cond",
                     video,
                     tval,
+                    time_embedding=None
+                    if time_embeddings is None
+                    else time_embeddings[step_index],
                     text_ids=text_ids,
                     text_mask=text_mask,
                     video_shape=request.video_shape,
@@ -242,6 +317,9 @@ class Cosmos3T2VScheduler(Scheduler):
                         "uncond",
                         video,
                         tval,
+                        time_embedding=None
+                        if time_embeddings is None
+                        else time_embeddings[step_index],
                         text_ids=neg_ids,
                         text_mask=neg_mask,
                         video_shape=request.video_shape,
@@ -257,15 +335,13 @@ class Cosmos3T2VScheduler(Scheduler):
                 else:
                     v_vel = v_cond
                     s_vel = s_cond
-                video = self.unipc.step(v_vel, timestep, video)
+                video = uni_v.step(v_vel, timestep, video)
                 if with_sound:
                     sound = uni_s.step(s_vel, timestep, sound)
-                if cond_latents is not None:
-                    video[:, :, cond_idx] = cond_latents[:, :, cond_idx]
+                if clean_values is not None:
+                    video[:, :, cond_idx] = clean_values
 
-        if with_sound:
-            return {"video": video, "sound": sound.transpose(1, 2).contiguous()}
-        return video
+        return finish(video, sound)
 
     @torch.no_grad()
     def decode(self, latents: torch.Tensor) -> torch.Tensor:

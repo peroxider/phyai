@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import functools
+from collections.abc import Iterator
 
 import torch
 import torch.nn as nn
@@ -832,27 +833,139 @@ class Cosmos3WanVAE(nn.Module):
             isinstance(m, WanCausalConv3d) for m in self.encoder.modules()
         )
 
-    @torch.no_grad()
-    def decode(self, latents: torch.Tensor) -> torch.Tensor:
-        """``[B, z_dim, t_lat, h_lat, w_lat]`` -> ``[B, 3, T, H, W]`` in [-1, 1]."""
+    def _decode_chunks(self, latents: torch.Tensor) -> Iterator[torch.Tensor]:
+        """Keep causal convolution history local to this decode."""
         z = latents * self.latents_std.to(latents) + self.latents_mean.to(latents)
         feat_map: list = [None] * self._conv_num
         conv_idx = [0]
         x = self.post_quant_conv(z)
         num_frame = x.shape[2]
-        out = None
         for i in range(num_frame):
             conv_idx[0] = 0
-            frame = self.decoder(
+            yield self.decoder(
                 x[:, :, i : i + 1, :, :],
                 feat_cache=feat_map,
                 feat_idx=conv_idx,
                 first_chunk=(i == 0),
             )
+
+    @torch.no_grad()
+    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+        """``[B, z_dim, t_lat, h_lat, w_lat]`` -> ``[B, 3, T, H, W]`` in [-1, 1]."""
+        out = None
+        for frame in self._decode_chunks(latents):
             out = frame if out is None else torch.cat([out, frame], dim=2)
         if self.patch_size != 1:
             out = unpatchify(out, self.patch_size)
         return torch.clamp(out, -1.0, 1.0)
+
+    @staticmethod
+    def _batch_slice(latents: torch.Tensor, size: int, rank: int) -> torch.Tensor:
+        """Pad the final partitions to equal collective sizes, preserving clip order."""
+        batch = latents.shape[0]
+        width = (batch + size - 1) // size
+        local = latents[rank * width : (rank + 1) * width]
+        if local.shape[0] < width:
+            pad = latents.new_zeros((width - local.shape[0], *latents.shape[1:]))
+            local = torch.cat((local, pad))
+        return local.contiguous()
+
+    @torch.no_grad()
+    def decode_batch_parallel(self, latents: torch.Tensor) -> torch.Tensor:
+        """Decode whole clips without spatial seams, then restore the input batch."""
+        import phyai.parallel as P
+
+        mesh = P.default_mesh()
+        size = mesh.group_size("world")
+        batch = latents.shape[0]
+        if size == 1 or batch == 1:
+            return self.decode(latents)
+        local = self._batch_slice(latents, size, mesh.group_rank("world"))
+        pixels = self.decode(local)
+        return P.all_gather(pixels.contiguous(), group="world", dim=0)[:batch]
+
+    @torch.no_grad()
+    def decode_streamed(
+        self, latents: torch.Tensor, *, halo: int = 2, batch_parallel: bool = False
+    ) -> torch.Tensor:
+        """Write one causal chunk at a time into the final video on each rank."""
+        import phyai.parallel as P
+
+        mesh = P.default_mesh()
+        size, rank = mesh.group_size("world"), mesh.group_rank("world")
+        b, _, t, h, w = latents.shape
+        if min(b, t, h, w) <= 0 or halo < 0:
+            raise ValueError("Expected a nonempty video and nonnegative halo")
+        gather_batch = batch_parallel and size > 1 and b > 1
+        if batch_parallel:
+            if gather_batch:
+                latents = self._batch_slice(latents, size, rank)
+            size, rank = 1, 0
+        rows, cols = self._tile_grid(size)
+        scale = self.scale_factor_spatial
+        # All ranks know the latent grid. Derive offsets without device reads.
+        tiles = []
+        for index in range(size):
+            row, col = divmod(index, cols)
+            _, _, y0, y1 = self._tile_bounds(h, rows, row, halo)
+            _, _, x0, x1 = self._tile_bounds(w, cols, col, halo)
+            if y1 <= y0 or x1 <= x0:
+                raise ValueError("Empty VAE tile, use fewer ranks or a larger halo")
+            tiles.append((y0, y1, x0, x1))
+        ys, ye, xs, xe = tiles[rank]
+        tile = latents[:, :, :, ys:ye, xs:xe].contiguous()
+        frames = 1 + (t - 1) * self.scale_factor_temporal
+        result = latents.new_empty((b, 3, frames, h * scale, w * scale))
+        if size > 1:
+            max_h = max(end - start for start, end, _, _ in tiles) * scale
+            max_w = max(end - start for _, _, start, end in tiles) * scale
+            weights = {}
+            regions = []
+            total = latents.new_zeros((1, 1, 1, h * scale, w * scale))
+            for y0, y1, x0, x1 in tiles:
+                height, width = (y1 - y0) * scale, (x1 - x0) * scale
+                if (height, width) not in weights:
+                    weights[height, width] = _feather_weight(
+                        height, width, halo * scale, latents.device, latents.dtype
+                    )
+                region = (slice(y0 * scale, y1 * scale), slice(x0 * scale, x1 * scale))
+                weight = weights[height, width]
+                total[..., region[0], region[1]] += weight
+                regions.append((region, weight))
+            total.clamp_min_(1e-6)
+
+        offset = 0
+        for chunk in self._decode_chunks(tile):
+            pixels = (
+                unpatchify(chunk, self.patch_size) if self.patch_size != 1 else chunk
+            )
+            pixels = pixels.clamp(-1, 1)
+            length, ph, pw = pixels.shape[-3:]
+            if (ph, pw) != (
+                (ye - ys) * scale,
+                (xe - xs) * scale,
+            ) or offset + length > frames:
+                raise RuntimeError("Decoded VAE chunk disagrees with configured scale")
+            dest = result[:, :, offset : offset + length]
+            if gather_batch:
+                gathered = P.all_gather(pixels.contiguous(), group="world", dim=0)
+                dest.copy_(gathered[:b])
+                del gathered
+            elif size == 1:
+                dest.copy_(pixels)
+            else:
+                buf = F.pad(pixels, (0, max_w - pw, 0, max_h - ph))
+                gathered = P.all_gather(buf.unsqueeze(0), group="world", dim=0)
+                dest.zero_()
+                for index, ((y, x), weight) in enumerate(regions):
+                    height, width = weight.shape[-2:]
+                    dest[..., y, x] += gathered[index, ..., :height, :width] * weight
+                dest.div_(total).clamp_(-1, 1)
+                del gathered, buf
+            offset += length
+        if offset != frames:
+            raise RuntimeError(f"VAE decoded {offset} frames, expected {frames}")
+        return result
 
     def _tile_grid(self, tp_size: int) -> tuple[int, int]:
         """Factor ``tp_size`` into a near-square ``(rows, cols)`` tile grid.

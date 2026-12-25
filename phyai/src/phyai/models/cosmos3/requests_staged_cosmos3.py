@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import torch
 
+from phyai.runtime.noise import NoisePlan
+
 
 @dataclass
 class Cosmos3VLMRequest:
@@ -55,6 +57,7 @@ class Cosmos3DenoiseRequest:
     num_inference_steps: int = 10
     seed: int = 42
     offload_after: bool = False
+    noise_plan: NoisePlan | None = None
 
 
 @dataclass

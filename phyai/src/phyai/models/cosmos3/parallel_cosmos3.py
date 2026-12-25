@@ -2,8 +2,63 @@
 
 from __future__ import annotations
 
+import torch
+
 from phyai.engine_config import ParallelConfig
 from phyai.parallel import default_mesh
+from phyai.parallel.sequence import SequenceShard
+
+
+class Cosmos3Context:
+    """Shard GEN video queries. Replicate UND and auxiliary tokens exactly once."""
+
+    def __init__(
+        self,
+        shard: SequenceShard,
+        batch: int,
+        suffix: int,
+        prompt: int,
+        device: torch.device,
+    ):
+        self.shard = shard
+        if device.type == "cuda":
+            try:
+                from magi_attention.api import flex_flash_attn_func
+            except ImportError as exc:
+                raise RuntimeError("Cosmos3 CUDA CP requires MagiAttention") from exc
+            self._magi = flex_flash_attn_func
+            starts = torch.arange(batch + 1, device=device, dtype=torch.int32)
+            spans = torch.stack((starts[:-1], starts[1:]), dim=1)
+            self.q_ranges = spans * (shard.width + suffix)
+            self.k_ranges = spans * (prompt + shard.tokens + suffix)
+        elif device.type != "cpu":
+            raise RuntimeError(f"No Cosmos3 CP attention backend for {device.type}")
+
+    def attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        prefix_k: torch.Tensor,
+        prefix_v: torch.Tensor,
+    ) -> torch.Tensor:
+        k, v = self.shard.gather_kv(k, v, prefix_k, prefix_v)
+        if q.device.type == "cpu":
+            # Numerical reference for Gloo tests.
+            return torch.nn.functional.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                enable_gqa=q.size(2) != k.size(2),
+            ).transpose(1, 2)
+        out, _ = self._magi(
+            q.flatten(0, 1).contiguous(),
+            k.flatten(0, 1),
+            v.flatten(0, 1),
+            q_ranges=self.q_ranges,
+            k_ranges=self.k_ranges,
+        )
+        return out.view_as(q)
 
 
 def group_rank_size(group: str) -> tuple[int, int]:
@@ -22,8 +77,8 @@ def validate_cosmos3_parallel(
 ) -> None:
     """Reject parallel sizes Cosmos3 does not implement.
 
-    Cosmos3 supports CFG parallelism (cfg_size 1 or 2) and dense tensor
-    parallelism; the tiled VAE decode runs on the ``world`` group.
+    Each CP rank holds a dense replica for its local video tokens. TP groups
+    must coincide for attention and dense projections within each replica.
     """
     if parallel.outer.cfg_size not in (1, 2):
         raise ValueError(
@@ -36,16 +91,15 @@ def validate_cosmos3_parallel(
         else replica_world_size
     )
     if (
-        resolved.dense.dp_size != 1
-        or resolved.dense.sequence_parallel
-        or resolved.attention.cp_size != 1
+        resolved.dense.dp_size != resolved.attention.cp_size
+        or (resolved.dense.sequence_parallel and resolved.dense.tp_size == 1)
         or resolved.attention.dp_size != 1
         or resolved.attention.decode_cp_size != 1
         or resolved.attention.tp_size != resolved.dense.tp_size
     ):
         raise ValueError(
-            "Cosmos3 requires matching dense/attention TP groups, dense DP=1, "
-            "attention DP/CP=1, and sequence_parallel=False."
+            "Cosmos3 requires matching dense/attention TP groups, dense DP=attention CP, "
+            "attention DP=1, decode CP=1, and TP>1 for sequence parallelism."
         )
 
 

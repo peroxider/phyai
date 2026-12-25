@@ -26,6 +26,7 @@ from phyai.models.cosmos3.modeling_cosmos3 import (
 from phyai.models.cosmos3.parallel_cosmos3 import validate_cosmos3_parallel
 from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest
 from phyai.models.cosmos3.scheduler_cosmos3 import Cosmos3T2VScheduler
+from phyai.models.cosmos3.batching_cosmos3 import Cosmos3BatchAdapter
 from phyai.models.cosmos3.configuration_cosmos3 import (
     Cosmos3Config,
     Cosmos3WanVAEConfig,
@@ -51,6 +52,10 @@ class Cosmos3Args(EntryArgs):
     weight_strict: bool = False
     torch_compile: bool = False
     compile_kwargs: dict | None = None
+    precompute_unipc: bool = False
+    stream_vae_decode: bool = False
+    return_latents: bool = False
+    batch_vae_decode: bool = False
 
 
 def _should_load_sound(args: Cosmos3Args, config: Cosmos3Config) -> bool:
@@ -65,8 +70,10 @@ class Cosmos3Entry(Entry):
     """Cosmos3 generation inference plugin entry (T2V / I2V / T2AV / I2AV)."""
 
     name: ClassVar[str] = "cosmos3"
+    batch_adapter = Cosmos3BatchAdapter()
     args_cls: ClassVar[type[EntryArgs]] = Cosmos3Args
 
+    unused_parallel_domains = frozenset({"moe"})
     parallel_domains: ClassVar[frozenset[str]] = frozenset(
         {"cfg", "dense", "attention"}
     )
@@ -85,6 +92,7 @@ class Cosmos3Entry(Entry):
         self.vae: Cosmos3WanVAE | None = None
         self.avae: Cosmos3AVAESoundDecoder | None = None
         self.scheduler: Cosmos3T2VScheduler | None = None
+        self.return_latents = False
 
     def setup(self, args: Cosmos3Args) -> None:  # type: ignore[override]
         """Build the transformer + VAE (+ AVAE), load weights, warm the scheduler."""
@@ -94,6 +102,7 @@ class Cosmos3Entry(Entry):
                 "path for a diffusion checkpoint this size)."
             )
         ckpt = Path(args.checkpoint_dir)
+        self.return_latents = args.return_latents
         eng = get_engine_config()
         device = eng.device.target
         dtype = eng.device.params_dtype
@@ -147,6 +156,9 @@ class Cosmos3Entry(Entry):
             device=device,
             flow_shift=args.flow_shift,
             use_karras_sigmas=use_karras,
+            precompute_unipc=args.precompute_unipc,
+            stream_vae_decode=args.stream_vae_decode,
+            batch_vae_decode=args.batch_vae_decode,
             use_cuda_graph=eng.runtime.use_cuda_graph,
             torch_compile=args.torch_compile,
             compile_kwargs=args.compile_kwargs,
@@ -160,12 +172,12 @@ class Cosmos3Entry(Entry):
             use_karras,
         )
 
-    def step(
-        self, request: Cosmos3T2VRequest
-    ) -> torch.Tensor | dict[str, torch.Tensor | int]:  # type: ignore[override]
+    def step(self, request: Cosmos3T2VRequest) -> torch.Tensor | dict[str, object]:  # type: ignore[override]
         """Run one generation request and decode it to media.
 
-        Video-only requests return pixels ``[B, 3, T, H, W]`` in ``[0, 1]``.
+        With a noise plan, the result includes video and a receipt. Enabling
+        return_latents also returns the pre-decode tensor as "latents". Otherwise,
+        video-only requests return pixels ``[B, 3, T, H, W]`` in ``[0, 1]``.
         Audio requests (``request.sound_frames`` set) return
         ``{"video": pixels, "sound": waveform [B, ch, samples] in [-1, 1],
         "sample_rate": int}``.
@@ -175,12 +187,23 @@ class Cosmos3Entry(Entry):
                 "Cosmos3Entry.step called before setup; the scheduler is None."
             )
         out = self.scheduler.step(request)
+        if self.return_latents and isinstance(out, torch.Tensor):
+            out = {"video": out}
         if isinstance(out, dict):
-            return {
-                "video": self.scheduler.decode(out["video"]),
-                "sound": self.scheduler.decode_sound(out["sound"]),
-                "sample_rate": self.scheduler.sound_sample_rate,
-            }
+            result: dict[str, object] = {"video": self.scheduler.decode(out["video"])}
+            if self.return_latents:
+                result["latents"] = out["video"]
+            if "sound" in out:
+                result["sound"] = self.scheduler.decode_sound(out["sound"])
+                result["sample_rate"] = self.scheduler.sound_sample_rate
+            if "receipt" in out:
+                result["receipt"] = dict(
+                    out["receipt"],
+                    stream_vae_decode=self.scheduler.vae_runner.stream_decode,
+                    batch_vae_decode=self.scheduler.vae_runner.batch_decode,
+                    **self.scheduler.runner.execution_receipt(self.scheduler.cfg_size),
+                )
+            return result
         return self.scheduler.decode(out)
 
     def close(self) -> None:
