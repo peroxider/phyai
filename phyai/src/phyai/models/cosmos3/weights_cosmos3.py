@@ -148,7 +148,16 @@ def validate_update(
     hash_content: bool = False,
     expected_shard: Cosmos3ShardManifest | None = None,
     batch_finite_checks: bool = False,
+    allow_missing: bool = False,
 ) -> Cosmos3WeightReceipt:
+    """Apply the update and optionally keep omitted weights in place.
+
+    ``allow_missing`` is for frozen prefixes: omitted weights retain their
+    current values, while layout and content checks still span the complete
+    transformer when requested.
+    """
+    if type(allow_missing) is not bool:
+        raise TypeError("allow_missing must be a bool")
     if not session.seen:
         raise RuntimeError("Cosmos3 update did not load any transformer weights")
     if expected_shard is not None and not isinstance(
@@ -157,7 +166,7 @@ def validate_update(
         raise TypeError("expected_shard must be a Cosmos3ShardManifest")
     if expected_shard is not None:
         expected_shard.validate()
-    report = session.finish(strict=True, require_all=True)
+    report = session.finish(strict=not allow_missing, require_all=True)
     return verify_loaded_shard(
         session,
         report,
@@ -165,6 +174,7 @@ def validate_update(
         hash_content=hash_content,
         expected_shard=expected_shard,
         batch_finite_checks=batch_finite_checks,
+        allow_missing=allow_missing,
     )
 
 
@@ -206,15 +216,25 @@ def verify_loaded_shard(
     hash_content: bool,
     expected_shard: Cosmos3ShardManifest | None,
     batch_finite_checks: bool = False,
+    allow_missing: bool = False,
 ) -> Cosmos3WeightReceipt:
-    """Check packed destinations after either loader has run its post-load hooks."""
-    if not report.loaded or report.missing or report.unexpected:
+    """Check packed destinations after either loader has run its post-load hooks.
+
+    With ``allow_missing`` the untouched weights stay in place, so a frozen
+    low-layer prefix can be excluded from the update while the complete
+    destination layout and content digest still cover the whole transformer.
+    """
+    if not report.loaded or report.unexpected or (report.missing and not allow_missing):
         raise RuntimeError("Cannot verify an incomplete Cosmos3 transformer")
+    keys = set(report.loaded)
+    if allow_missing:
+        keys.update(report.missing)
+    loaded = set(report.loaded)
     parameters = {id(p): name for name, p in session.model.named_parameters()}
     layout = []
     checks: dict[torch.device, list[torch.Tensor]] = {}
     destinations = {}
-    for key in sorted(report.loaded):
+    for key in sorted(keys):
         param, shard, _ = session.index[key]
         if id(param) not in parameters or param.is_meta:
             raise RuntimeError(f"Invalid destination for Cosmos3 weight {key!r}")
@@ -222,7 +242,7 @@ def verify_loaded_shard(
             (key, parameters[id(param)], shard, tuple(param.shape), str(param.dtype))
         )
         name = parameters[id(param)]
-        if name not in destinations and param.is_floating_point():
+        if key in loaded and name not in destinations and param.is_floating_point():
             checks.setdefault(param.device, []).append(param)
         destinations[name] = param
     for device, tensors in checks.items():
