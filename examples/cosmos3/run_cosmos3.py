@@ -109,6 +109,16 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--steps", type=int, default=35)
     parser.add_argument("--guidance-scale", type=float, default=6.0)
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Capture the denoising graph; the first request warms it up.",
+    )
+    parser.add_argument(
+        "--precompute-unipc",
+        action="store_true",
+        help="Precompute UniPC solver coefficients instead of recomputing per step.",
+    )
     parser.add_argument("--flow-shift", type=float, default=10.0)
     parser.add_argument(
         "--use-karras-sigmas",
@@ -219,6 +229,7 @@ def main() -> None:
                     flow_shift=args.flow_shift,
                     use_karras_sigmas=use_karras,
                     load_sound=(True if args.sound else None),
+                    precompute_unipc=args.precompute_unipc,
                     return_latents=args.return_latents,
                 ),
                 config=EngineConfig(
@@ -228,7 +239,7 @@ def main() -> None:
                         dense=DenseParallelConfig(tp_size=args.tp),
                         attention=AttentionParallelConfig(tp_size=args.tp),
                     ),
-                    runtime=RuntimeConfig(use_cuda_graph=False),
+                    runtime=RuntimeConfig(use_cuda_graph=args.cuda_graph),
                 ),
             ),
             deployment=deployment,
