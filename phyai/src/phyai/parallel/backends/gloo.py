@@ -3,10 +3,10 @@
 Sibling of :class:`NcclBackend`. Reasons gloo gets its own backend rather
 than living inside ``NcclBackend``:
 
-  - **Different API surface.** gloo does not support
-    ``all_gather_into_tensor`` / ``reduce_scatter_tensor`` (the "tensor"
-    variants); we have to use the list-based APIs (``all_gather``,
-    ``reduce_scatter``) instead.
+  - **Different API surface.** torch 2.11 gloo supports the tensor variants
+    for dim-0 payloads, while non-zero gather/scatter dimensions still need
+    the list-based APIs. Keeping those choices here avoids duplicating them
+    in the NCCL backend.
   - **Different scope.** gloo is the natural CPU collective backend and
     is also used as the bootstrap channel for PyNCCL's unique-id exchange.
     Keeping it isolated lets us register / un-register it independently.
@@ -101,7 +101,7 @@ class GlooBackend:
         return handler(pg, **kwargs)
 
     # ------------------------------------------------------------------
-    # primitives — list-based variants for gloo
+    # primitives — tensor variants where torch 2.11 gloo supports them
     # ------------------------------------------------------------------
 
     def _all_reduce(self, pg, *, input, output, reduce_op, **_):
@@ -111,18 +111,10 @@ class GlooBackend:
 
     def _all_gather(self, pg, *, input, output, dim, **_):
         x = input.contiguous()
-        ws = dist.get_world_size(group=pg)
         if dim == 0:
-            # Build per-rank views into `output`. ``all_gather`` writes
-            # into the buffer list passed in; we then copy back any
-            # views that didn't share storage (in practice they do).
-            chunk_views = list(output.chunk(ws, dim=0))
-            buffers = [v.contiguous() for v in chunk_views]
-            dist.all_gather(buffers, x, group=pg)
-            for v, b in zip(chunk_views, buffers):
-                if v.data_ptr() != b.data_ptr():
-                    v.copy_(b)
+            dist.all_gather_into_tensor(output, x, group=pg)
             return output
+        ws = dist.get_world_size(group=pg)
         # dim != 0: gather into a stacked buffer, then reshape.
         stacked = torch.empty(
             (ws,) + tuple(x.shape),
@@ -137,6 +129,9 @@ class GlooBackend:
 
     def _reduce_scatter(self, pg, *, input, output, dim, reduce_op, **_):
         x = input.contiguous()
+        if dim == 0:
+            dist.reduce_scatter_tensor(output, x, op=reduce_op, group=pg)
+            return output
         ws = dist.get_world_size(group=pg)
         chunks = [c.contiguous() for c in x.chunk(ws, dim=dim)]
         dist.reduce_scatter(output, chunks, op=reduce_op, group=pg)

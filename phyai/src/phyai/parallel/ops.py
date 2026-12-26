@@ -22,7 +22,7 @@ from torch import Tensor
 from phyai.parallel.backend import Op
 from phyai.parallel.dispatch import get_dispatcher
 from phyai.parallel.mesh import Mesh
-from phyai.parallel.state import resolve_mesh
+from phyai.parallel.state import Mode, current_mode, resolve_mesh
 
 
 def _name(m: "str | Mesh") -> str:
@@ -96,8 +96,7 @@ def _execute(
 # =============================================================================
 
 
-@torch.library.custom_op("phyai::all_reduce", mutates_args=())
-def _all_reduce_op(
+def _all_reduce_impl(
     x: Tensor,
     mesh_name: str,
     group: str,
@@ -119,9 +118,24 @@ def _all_reduce_op(
     )
 
 
+@torch.library.custom_op("phyai::all_reduce", mutates_args=())
+def _all_reduce_op(
+    x: Tensor,
+    mesh_name: str,
+    group: str,
+    reduce_op: int,
+) -> Tensor:
+    return _all_reduce_impl(x, mesh_name, group, reduce_op)
+
+
 @_all_reduce_op.register_fake
 def _(x: Tensor, mesh_name: str, group: str, reduce_op: int) -> Tensor:
     return torch.empty_like(x)
+
+
+def _eager_collective() -> bool:
+    """Bypass the custom-op wrapper in eager mode while keeping it for graphs."""
+    return current_mode() is Mode.EAGER and not torch.compiler.is_compiling()
 
 
 def all_reduce(
@@ -132,7 +146,11 @@ def all_reduce(
     mesh: "str | Mesh" = "model",
 ) -> Tensor:
     """All-reduce ``x`` along ``group`` of ``mesh``."""
-    return torch.ops.phyai.all_reduce.default(x, _name(mesh), group, int(op))
+    mesh_name = _name(mesh)
+    reduce_op = int(op)
+    if _eager_collective():
+        return _all_reduce_impl(x, mesh_name, group, reduce_op)
+    return torch.ops.phyai.all_reduce.default(x, mesh_name, group, reduce_op)
 
 
 # =============================================================================
@@ -140,8 +158,7 @@ def all_reduce(
 # =============================================================================
 
 
-@torch.library.custom_op("phyai::all_gather", mutates_args=())
-def _all_gather_op(
+def _all_gather_impl(
     x: Tensor,
     mesh_name: str,
     group: str,
@@ -165,6 +182,16 @@ def _all_gather_op(
     )
 
 
+@torch.library.custom_op("phyai::all_gather", mutates_args=())
+def _all_gather_op(
+    x: Tensor,
+    mesh_name: str,
+    group: str,
+    dim: int,
+) -> Tensor:
+    return _all_gather_impl(x, mesh_name, group, dim)
+
+
 @_all_gather_op.register_fake
 def _(x: Tensor, mesh_name: str, group: str, dim: int) -> Tensor:
     mesh = resolve_mesh(mesh_name)
@@ -183,7 +210,10 @@ def all_gather(
 ) -> Tensor:
     if dim < 0:
         dim += x.ndim
-    return torch.ops.phyai.all_gather.default(x, _name(mesh), group, dim)
+    mesh_name = _name(mesh)
+    if _eager_collective():
+        return _all_gather_impl(x, mesh_name, group, dim)
+    return torch.ops.phyai.all_gather.default(x, mesh_name, group, dim)
 
 
 # =============================================================================
@@ -191,8 +221,7 @@ def all_gather(
 # =============================================================================
 
 
-@torch.library.custom_op("phyai::reduce_scatter", mutates_args=())
-def _reduce_scatter_op(
+def _reduce_scatter_impl(
     x: Tensor,
     mesh_name: str,
     group: str,
@@ -223,6 +252,17 @@ def _reduce_scatter_op(
     )
 
 
+@torch.library.custom_op("phyai::reduce_scatter", mutates_args=())
+def _reduce_scatter_op(
+    x: Tensor,
+    mesh_name: str,
+    group: str,
+    dim: int,
+    reduce_op: int,
+) -> Tensor:
+    return _reduce_scatter_impl(x, mesh_name, group, dim, reduce_op)
+
+
 @_reduce_scatter_op.register_fake
 def _(x: Tensor, mesh_name: str, group: str, dim: int, reduce_op: int) -> Tensor:
     mesh = resolve_mesh(mesh_name)
@@ -242,12 +282,16 @@ def reduce_scatter(
 ) -> Tensor:
     if dim < 0:
         dim += x.ndim
+    mesh_name = _name(mesh)
+    reduce_op = int(op)
+    if _eager_collective():
+        return _reduce_scatter_impl(x, mesh_name, group, dim, reduce_op)
     return torch.ops.phyai.reduce_scatter.default(
         x,
-        _name(mesh),
+        mesh_name,
         group,
         dim,
-        int(op),
+        reduce_op,
     )
 
 

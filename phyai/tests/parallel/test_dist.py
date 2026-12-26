@@ -143,6 +143,43 @@ def test_launcher_environment_drives_rank_rendezvous_and_timeout(trace):
     assert "timeout" not in kwargs  # None keeps torch's own default
 
 
+def test_gloo_dim0_uses_tensor_collectives(monkeypatch):
+    from phyai.parallel.backends.gloo import GlooBackend
+
+    calls = []
+    monkeypatch.setattr(
+        dist,
+        "all_gather_into_tensor",
+        lambda output, input, group=None: calls.append(
+            ("gather", tuple(output.shape), tuple(input.shape), group)
+        ),
+    )
+    monkeypatch.setattr(
+        dist,
+        "reduce_scatter_tensor",
+        lambda output, input, op=None, group=None: calls.append(
+            ("scatter", tuple(output.shape), tuple(input.shape), op, group)
+        ),
+    )
+    backend = GlooBackend()
+    pg = object()
+    x = torch.arange(8, dtype=torch.float32)
+    gathered = torch.empty(16)
+    backend._all_gather(pg, input=x, output=gathered, dim=0)
+    scattered = torch.empty(4)
+    backend._reduce_scatter(
+        pg,
+        input=x,
+        output=scattered,
+        dim=0,
+        reduce_op=dist.ReduceOp.SUM,
+    )
+    assert calls == [
+        ("gather", (16,), (8,), pg),
+        ("scatter", (4,), (8,), dist.ReduceOp.SUM, pg),
+    ]
+
+
 def test_existing_group_is_reused_only_when_its_size_matches(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_world_size", lambda: 4)
