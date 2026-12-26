@@ -476,6 +476,25 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
                 )
 
 
+class _QKVSubsetView:
+    """Minimal layer view exposing a contiguous K/V suffix of a QKV weight."""
+
+    def __init__(
+        self,
+        parent: ColumnParallelLinear,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> None:
+        self.weight = weight
+        self.bias = bias
+        self.spec = parent.spec
+        self.params_dtype = parent.params_dtype
+        self.kernel_role = parent.kernel_role
+        self.gemm_call = parent.kv_gemm_call
+        if hasattr(parent, "out_dtype"):
+            self.out_dtype = parent.out_dtype
+
+
 class QKVParallelLinear(ColumnParallelLinear):
     """Q/K/V fused ColumnParallelLinear with GQA support.
 
@@ -600,6 +619,43 @@ class QKVParallelLinear(ColumnParallelLinear):
                 self.bias.weight_loader = fused(
                     fuse_dim=0, legs=leg_dict, mesh=self._mesh
                 )
+
+    def forward_kv(self, x: torch.Tensor) -> torch.Tensor:
+        """Project only the local K/V suffix of the fused QKV weight.
+
+        The final layer of a KV-caching model can skip its unused Q rows. The
+        returned tensor concatenates the local K and V partitions along the last
+        dimension. Quantized weights, output gathers and deferred biases keep
+        the full projection and slice the result, so their contracts are
+        unchanged.
+        """
+        q_size, k_size, v_size = self.output_partition_sizes
+        if (
+            not isinstance(self.spec, Bf16Spec)
+            or self.gather_output
+            or self.skip_bias_add
+        ):
+            y, _ = self.forward(x)
+            return y[..., q_size:]
+        if self.sequence_parallel:
+            x = P.all_gather(x, group=self.group, dim=0, mesh=self.mesh_name)
+        weight = self.weight[q_size:]
+        bias = None if self.bias is None else self.bias[q_size:]
+        if (
+            not hasattr(self, "kv_gemm_call")
+            or self.kv_gemm_call.role != self.kernel_role
+        ):
+            self.kv_gemm_call = CallSite("gemm", role=self.kernel_role)
+        view = _QKVSubsetView(self, weight, bias)
+        kernel = _resolve_linear_kernel(
+            view,
+            x,
+            M=_M_of(x),
+            N=k_size + v_size,
+            K=self.input_size_per_partition,
+            bias=bias,
+        )
+        return kernel.execute(view, x, bias)
 
 
 class RowParallelLinear(LinearBase):

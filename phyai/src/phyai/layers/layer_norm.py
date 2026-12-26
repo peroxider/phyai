@@ -39,6 +39,7 @@ separately selectable ``forward_gated_residual`` path. AdaRMSNorm's
 
 from __future__ import annotations
 
+import math
 from typing import Tuple, Union, Optional
 
 import torch
@@ -101,8 +102,9 @@ class RMSNorm(nn.Module):
     The forward signature is ``forward(x, residual=None)``:
 
     * with ``residual`` left as ``None``, returns the normalized tensor;
-    * with a ``residual`` tensor, returns ``(y, residual)``. Both buffers
-      are written in place by the kernel and the same objects come back.
+    * with a ``residual`` tensor, returns ``(y, residual)``. On the fused
+      kernel path both buffers are written in place and the same objects come
+      back; training fallbacks may return new tensors.
 
     On the no-residual path, higher-rank inputs are flattened to 2-D for
     the kernel and reshaped back. ``preserve_3d_layout=True`` instead passes
@@ -813,4 +815,92 @@ class AdaRMSNorm(nn.Module):
         )
 
 
-__all__ = ["AdaRMSNorm", "GatedRMSNorm", "GemmaRMSNorm", "LayerNorm", "RMSNorm"]
+class WeightedAdaRMSNorm(nn.Module):
+    """Weighted RMSNorm with condition-dependent FiLM modulation.
+
+    Computes ``(1 + gamma) * (weight * rmsnorm(x)) + beta`` with the RMS
+    reduction, weight multiply and FiLM arithmetic in fp32, then casts only
+    the final result to ``x.dtype``. ``x`` is 2-D ``(B, H)`` or 3-D
+    ``(B, S, H)``; ``gamma`` and ``beta`` are ``(1, H)`` or ``(B, H)``.
+    The affine tensors are supplied by the caller, so this module is
+    stateless and can be reused by checkpoint-compatible wrappers.
+    """
+
+    def __init__(
+        self,
+        eps: float = 1e-6,
+        *,
+        backend: str | None = None,
+        kernel_role: str = "norm.weighted_adarmsnorm",
+    ) -> None:
+        super().__init__()
+        if not math.isfinite(eps) or eps <= 0:
+            raise ValueError("eps must be finite and positive")
+        self.variance_epsilon = eps
+        self._call = CallSite(
+            "weighted_adarmsnorm",
+            role=kernel_role,
+            prefer=backend_preference("weighted_adarmsnorm", backend),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        gamma: torch.Tensor,
+        beta: torch.Tensor,
+    ) -> torch.Tensor:
+        if (
+            x.dim() not in (2, 3)
+            or x.shape[-1] == 0
+            or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            raise ValueError(
+                "weighted AdaRMSNorm requires a 2-D or 3-D fp16, bf16, or fp32 "
+                "input with nonempty hidden dimension"
+            )
+        for parameter in (weight, gamma, beta):
+            if parameter.dtype not in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+            ):
+                raise ValueError("weight, gamma and beta must use fp16, bf16, or fp32")
+            if parameter.device != x.device:
+                raise ValueError("weight, gamma and beta must share the input device")
+        if weight.dim() != 1 or weight.shape[0] != x.shape[-1]:
+            raise ValueError("weight must have shape (hidden,)")
+        for parameter in (gamma, beta):
+            if (
+                parameter.dim() != 2
+                or parameter.shape[0] not in (1, x.shape[0])
+                or parameter.shape[1] != x.shape[-1]
+            ):
+                raise ValueError(
+                    "gamma and beta must broadcast from (B, hidden) or (1, hidden)"
+                )
+        selected = self._call.select(
+            device=x.device,
+            dtype={
+                "input": x.dtype,
+                "weight": weight.dtype,
+                "gamma": gamma.dtype,
+                "beta": beta.dtype,
+            },
+            dims={
+                "batch": x.shape[0],
+                "tokens": x.numel() // x.shape[-1],
+                "hidden": x.shape[-1],
+            },
+        )
+        return selected.execute(x, weight, gamma, beta, self.variance_epsilon)
+
+
+__all__ = [
+    "AdaRMSNorm",
+    "GatedRMSNorm",
+    "GemmaRMSNorm",
+    "LayerNorm",
+    "RMSNorm",
+    "WeightedAdaRMSNorm",
+]

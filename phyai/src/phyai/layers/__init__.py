@@ -11,6 +11,7 @@ from phyai.layers.layer_norm import (
     GemmaRMSNorm,
     LayerNorm,
     RMSNorm,
+    WeightedAdaRMSNorm,
 )
 from phyai.layers.rotary_embedding import (
     ROPE_INV_FREQ_FNS,
@@ -32,6 +33,7 @@ __all__ = [
     "LayerNormModulation",
     "TransformerBlock",
     "RMSNorm",
+    "WeightedAdaRMSNorm",
     "QKRMSNormRotary",
     "SiLU",
     "Snake1d",

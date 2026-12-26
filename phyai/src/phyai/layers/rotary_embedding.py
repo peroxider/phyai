@@ -60,8 +60,10 @@ Limitations
 * No fused FP8 RoPE (flashinfer's ``rope_quantize_fp8``); not needed for
   prefill-only VLA today.
 * No in-place variant — output buffers are always freshly allocated.
-* The precomputed-cos/sin path uses the eager apply; flashinfer has no
-  kernel that takes pre-gathered cos/sin tensors today.
+* ``RotaryEmbedding.apply`` keeps the eager precomputed-cos/sin path so its
+  backend hint stays authoritative. Call :func:`apply_rope_precomputed` when
+  selecting a catalog kernel for already-gathered cos/sin is desired; Ascend
+  uses ``npu_rotary_mul`` for supported layouts and falls back to eager.
 """
 
 from __future__ import annotations
@@ -74,6 +76,9 @@ import torch.nn as nn
 
 from phyai.engine_config import get_engine_config
 from phyai.kernel.call import CallSite, backend_preference
+
+_PRECOMPUTED_ROPE_CALL = CallSite("rope_precomputed", role="rope")
+_PRECOMPUTED_ROPE_K_CALL = CallSite("rope_precomputed_k", role="rope")
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +292,90 @@ def apply_rope(
             torch.cat([k_rot, k_pass], dim=-1),
         )
     return apply_fn(q, k, cos, sin, unsqueeze_dim=-2)
+
+
+def apply_rope_precomputed(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    interleave: bool = False,
+    rotary_dim: int | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Rotate Q/K with caller-supplied cos/sin through the kernel catalog.
+
+    ``cos`` and ``sin`` may already carry a head axis (for example
+    ``[B, S, 1, D]``) or omit it (``[B, S, D]``). The function selects
+    ``rope_precomputed`` for the current device and falls back to the eager
+    rotation when no native implementation supports the layout.
+    """
+    if q.ndim not in (3, 4) or k.ndim != q.ndim:
+        raise ValueError("precomputed RoPE expects matching rank-3 or rank-4 Q and K")
+    if q.shape[:-2] != k.shape[:-2] or q.shape[-1] != k.shape[-1]:
+        raise ValueError("precomputed RoPE expects matching tokens and head dimensions")
+    if q.device != k.device:
+        raise ValueError("precomputed RoPE expects Q and K on the same device")
+    if rotary_dim is None:
+        rotary_dim = q.shape[-1]
+    if rotary_dim <= 0 or rotary_dim > q.shape[-1] or rotary_dim % 2:
+        raise ValueError("rotary_dim must be positive, even, and within head_dim")
+    cos = cos.to(dtype=q.dtype, device=q.device)
+    sin = sin.to(dtype=q.dtype, device=q.device)
+    batch, tokens = (q.shape[0], q.shape[1]) if q.ndim == 4 else (1, q.shape[0])
+    selection = _PRECOMPUTED_ROPE_CALL.select(
+        device=q.device,
+        dtype={"input": q.dtype, "cos": cos.dtype, "sin": sin.dtype},
+        dims={
+            "batch": batch,
+            "tokens": tokens,
+            "head_dim": q.shape[-1],
+            "rotary_dim": rotary_dim,
+            "heads_q": q.shape[-2],
+            "heads_k": k.shape[-2],
+        },
+        attrs={"interleave": bool(interleave)},
+    )
+    return selection.execute(q, k, cos, sin, rotary_dim)
+
+
+def apply_rope_precomputed_k(
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    interleave: bool = False,
+    rotary_dim: int | None = None,
+) -> torch.Tensor:
+    """Rotate K only with caller-supplied cos/sin through the kernel catalog.
+
+    This is the single-tensor counterpart of :func:`apply_rope_precomputed`
+    for callers that discard Q. Shapes and validation match the paired form:
+    K is rank-3 ``(S, H, D)`` or rank-4 ``(B, S, H, D)``, and cos/sin may
+    already carry a head axis.
+    """
+    if k.ndim not in (3, 4):
+        raise ValueError("precomputed K RoPE expects rank-3 or rank-4 K")
+    if rotary_dim is None:
+        rotary_dim = k.shape[-1]
+    if rotary_dim <= 0 or rotary_dim > k.shape[-1] or rotary_dim % 2:
+        raise ValueError("rotary_dim must be positive, even, and within head_dim")
+    cos = cos.to(dtype=k.dtype, device=k.device)
+    sin = sin.to(dtype=k.dtype, device=k.device)
+    batch, tokens = (k.shape[0], k.shape[1]) if k.ndim == 4 else (1, k.shape[0])
+    selection = _PRECOMPUTED_ROPE_K_CALL.select(
+        device=k.device,
+        dtype={"input": k.dtype, "cos": cos.dtype, "sin": sin.dtype},
+        dims={
+            "batch": batch,
+            "tokens": tokens,
+            "head_dim": k.shape[-1],
+            "rotary_dim": rotary_dim,
+            "heads_k": k.shape[-2],
+        },
+        attrs={"interleave": bool(interleave)},
+    )
+    return selection.execute(k, cos, sin, rotary_dim)
 
 
 def compute_cos_sin_from_inv_freq(
@@ -779,6 +868,8 @@ __all__ = [
     "RotaryEmbedding",
     "InterleavedMRotaryEmbedding",
     "apply_rope",
+    "apply_rope_precomputed",
+    "apply_rope_precomputed_k",
     "apply_rotary_pos_emb",
     "compute_cos_sin_from_inv_freq",
     "compute_qwen3vl_mrope_cos_sin_from_inv_freq",
