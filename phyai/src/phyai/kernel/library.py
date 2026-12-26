@@ -32,7 +32,7 @@ _DISTRIBUTIONS = {
     "fla": "flash-linear-attention",
     "flash_qla": "flash-qla",
     "humming": "humming-kernels",
-    "torch_npu_fusion_attention": "torch-npu",
+    "torch_npu_fused_infer_attention_score": "torch-npu",
 }
 
 #: Import name -> module whose ``available()`` probes it, for libraries that
@@ -48,13 +48,12 @@ _DELEGATED_PROBES = {
 #: second vendor runtime.
 _TORCH_NPU_PROBES = {
     "torch_npu": "npu_rms_norm",
-    "torch_npu_fusion_attention": "npu_fusion_attention",
+    "torch_npu_fused_infer_attention_score": "npu_fused_infer_attention_score",
     "torch_npu_swiglu": "npu_swiglu",
     "torch_npu_gelu_mul": "npu_gelu_mul",
-    "torch_npu_silu": "npu_silu",
     "torch_npu_rotary_mul": "npu_rotary_mul",
-    "torch_npu_layer_norm_eval": "npu_layer_norm_eval",
     "torch_npu_gemma_rms_norm": "npu_gemma_rms_norm",
+    "torch_npu_add_rms_norm_v2": "npu_add_rms_norm_v2",
 }
 
 _probes: dict[str, bool] = {}

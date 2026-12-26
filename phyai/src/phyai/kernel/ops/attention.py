@@ -132,9 +132,11 @@ ILUVATAR_PAGED = all_of(
 
 # SDPA supports padded layouts.
 SDPA_ATTENTION = attrs.layout == "padded"
+# Only the inference operator supports ACL graph capture; the training-only
+# npu_fusion_attention operator does not.
 ASCEND_ATTENTION = all_of(
     device.vendor == "ascend",
-    lib.has("torch_npu_fusion_attention"),
+    lib.has("torch_npu_fused_infer_attention_score"),
     SDPA_ATTENTION,
     dtype.input.in_(HALF_FLOATS),
     same(dtype.input, dtype.key, dtype.value),
@@ -146,11 +148,11 @@ ASCEND_ATTENTION = all_of(
     attrs.has_attn_bias != True,
     attrs.sliding_window.is_none(),
     attrs.logits_soft_cap.is_none(),
-    # The short causal prompt uses an explicit triangular mask. Long GEN
-    # sequences are bidirectional and do not allocate a quadratic mask.
-    implies(
-        attrs.causal, all_of(same(shape.tokens, shape.kv_tokens), shape.tokens <= 2048)
-    ),
+    # Causal prompts up to 2048 positions per sequence use an explicit
+    # triangular mask; longer sequences use the operator's right-down causal
+    # mode with a shared optimized mask. Long GEN sequences are bidirectional
+    # and allocate no mask.
+    implies(attrs.causal, same(shape.tokens, shape.kv_tokens)),
 )
 HYGON_BW1000 = (device.vendor == "amd") & (device.arch == "gfx936")
 HYGON_RAGGED_ATTENTION = all_of(

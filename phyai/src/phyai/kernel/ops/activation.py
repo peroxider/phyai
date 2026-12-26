@@ -99,10 +99,12 @@ def _ascend_gelu_mul(facts, params):
 
 
 def _ascend_silu(facts, params):
-    from torch_npu import npu_silu
+    import torch.nn.functional as F
 
     def silu(value):
-        return npu_silu(value.contiguous())
+        # npu_silu is deprecated and does not dispatch through aclnn on newer
+        # stacks. PyTorch's activation dispatches to the vendor operator.
+        return F.silu(value.contiguous())
 
     return silu
 
@@ -275,7 +277,7 @@ def register(catalog: Catalog) -> None:
                 priority=Priority.OPTIMIZED + 2,
                 when=all_of(
                     device.vendor == "ascend",
-                    lib.has("torch_npu_silu"),
+                    lib.has("torch_npu"),
                     dtype.input.in_({"fp16", "fp32"}),
                     attrs.gated == False,
                     attrs.activation == "silu",
