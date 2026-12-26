@@ -43,6 +43,44 @@ def weighted_difference(
     return torch.einsum("k,bkc...->bc...", weights, torch.stack(differences, dim=1))
 
 
+def solve_small_linear(matrix: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Solve a small dense system without the NPU CPU linalg fallback.
+
+    Ascend does not implement ``aten::_linalg_solve_ex`` natively. UniPC only
+    needs a small order-by-order system, so use Gaussian elimination with
+    partial pivoting on the device instead of triggering an implicit CPU
+    fallback.
+    """
+    if matrix.device.type != "npu" or matrix.ndim != 2 or rhs.ndim not in (1, 2):
+        return torch.linalg.solve(matrix, rhs)
+    if matrix.shape[0] != matrix.shape[1]:
+        return torch.linalg.solve(matrix, rhs)
+
+    size = matrix.shape[0]
+    work = matrix.to(torch.float32).clone()
+    result = rhs.to(torch.float32).reshape(size, -1).clone()
+    for column in range(size):
+        pivot_index = int(torch.argmax(work[column:, column].abs()).item()) + column
+        if pivot_index != column:
+            row = work[column].clone()
+            work[column] = work[pivot_index]
+            work[pivot_index] = row
+            row = result[column].clone()
+            result[column] = result[pivot_index]
+            result[pivot_index] = row
+        pivot = work[column, column]
+        for row in range(column + 1, size):
+            factor = work[row, column] / pivot
+            work[row, column:] = work[row, column:] - factor * work[column, column:]
+            result[row] = result[row] - factor * result[column]
+
+    solution = torch.empty_like(result)
+    for row in range(size - 1, -1, -1):
+        tail = work[row, row + 1 :] @ solution[row + 1 :]
+        solution[row] = (result[row] - tail) / work[row, row]
+    return solution.reshape(rhs.shape).to(rhs.dtype)
+
+
 class UniPCMultistepSampler:
     """Order-2 UniPC (bh2) for flow-prediction / predict-x0 sampling.
 
@@ -242,7 +280,7 @@ class UniPCMultistepSampler:
                 h_phi_k = h_phi_k / hh - 1.0 / factorial_i
             r_mat = torch.stack(r_rows)
             b_vec = torch.stack(b_rows).to(device)
-            rhos_c = torch.linalg.solve(r_mat, b_vec).to(device=device, dtype=dtype)
+            rhos_c = solve_small_linear(r_mat, b_vec).to(device=device, dtype=dtype)
 
         x_t = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
         corr_res = weighted_difference(rhos_c[:-1], d1s) if d1s else 0.0
@@ -296,4 +334,4 @@ class UniPCMultistepSampler:
         return prev_sample
 
 
-__all__ = ["UniPCMultistepSampler"]
+__all__ = ["UniPCMultistepSampler", "solve_small_linear"]

@@ -17,6 +17,7 @@ from phyai.models.cosmos3.model_runner_staged_cosmos3 import (
 )
 from phyai.models.cosmos3.sampler_unipc import (
     UniPCMultistepSampler,
+    solve_small_linear,
     weighted_difference,
 )
 from phyai.runtime.model_runner import ModelRunner
@@ -89,7 +90,7 @@ def native_update_coefficients(
             rhs.append(h_phi_k * factorial_i / b_h)
             factorial_i *= row + 1
             h_phi_k = h_phi_k / hh - 1.0 / factorial_i
-        rhos = torch.linalg.solve(torch.stack(rows), torch.stack(rhs).to(device)).to(
+        rhos = solve_small_linear(torch.stack(rows), torch.stack(rhs).to(device)).to(
             device=device, dtype=dtype
         )
     elif corrector or order > 1:

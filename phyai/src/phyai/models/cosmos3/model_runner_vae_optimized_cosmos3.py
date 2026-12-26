@@ -1,4 +1,4 @@
-"""Bounded CUDA graphs for native Cosmos3 VAE encoding and decoding."""
+"""Bounded device graphs for native Cosmos3 VAE encoding and decoding."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ class Cosmos3OptimizedVAERunner(Cosmos3VAERunner):
         names = ("latents_mean", "latents_std")
         if all(getattr(self.vae, name).device == device for name in names):
             return
-        # CPU-to-CUDA copies must happen before capture. Both stages use these
+        # Host-to-device copies must happen before capture. Both stages use these
         # buffers, so changing their storage invalidates both graph caches.
         self.invalidate_cache()
         for name in names:

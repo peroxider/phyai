@@ -368,7 +368,7 @@ class Cosmos3DiTRunner(ModelRunner):
             raise RuntimeError(
                 "Stage GEN weights on the execution device before generation"
             )
-        # Batched FlashInfer plans are mutable; preserve the existing eager path.
+        # Batched attention plans are mutable; preserve the existing eager path.
         use_graph = (
             self.use_cuda_graph
             and supports_graph(latent.device)

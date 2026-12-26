@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from phyai.runtime.noise import NoiseBatch
-from phyai.device import supports_graph
+from phyai.device import get_device_backend, supports_graph
 from phyai.models.cosmos3.modeling_cosmos3 import Cosmos3Transformer
 from phyai.models.cosmos3.model_runner_staged_cosmos3 import (
     Cosmos3DiTRunner,
@@ -101,16 +101,19 @@ class Cosmos3StagedScheduler(Scheduler):
             self.vae.setup()
         self.ready = True
 
+    def _synchronize(self) -> None:
+        """Wait for work queued on the staged accelerator."""
+        if self.device.type in {"cuda", "npu"}:
+            get_device_backend(self.device).module.synchronize(self.device)
+
     def timed_call(
         self, operation: Callable[[], StageOutput]
     ) -> tuple[StageOutput, float]:
         """Measure synchronous wall time, including host orchestration in the stage."""
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._synchronize()
         start = perf_counter()
         result = operation()
-        if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+        self._synchronize()
         return result, (perf_counter() - start) * 1000.0
 
     def execute_stage(
@@ -671,9 +674,11 @@ class Cosmos3StagedScheduler(Scheduler):
         self.dit.offload()
 
     def release_unused_memory(self) -> None:
-        if self.device.type == "cuda":
-            with torch.cuda.device(self.device):
-                torch.cuda.empty_cache()
+        if self.device.type not in {"cuda", "npu"}:
+            return
+        module = get_device_backend(self.device).module
+        with module.device(self.device):
+            module.empty_cache()
 
     def close(self) -> None:
         self.rollout.close()

@@ -22,11 +22,20 @@ from phyai.weights.shards import replicated
 from phyai.layers.layer_norm import RMSNorm
 from phyai.layers.mlp.dense_mlp import DenseMLP
 from phyai.layers.vocab_embedding import VocabParallelEmbedding
-from phyai.layers.rotary_embedding import InterleavedMRotaryEmbedding, rotate_half
+from phyai.layers.rotary_embedding import (
+    InterleavedMRotaryEmbedding,
+    apply_rope_precomputed,
+    apply_rope_precomputed_k,
+    rotate_half,
+)
 from phyai.layers.attention.nocache.base import AttnCtx
 from phyai.layers.attention.nocache.layer import Attention
 from phyai.models.cosmos3.configuration_cosmos3 import Cosmos3Config
-from phyai.models.cosmos3.parallel_cosmos3 import Cosmos3Context, group_rank_size
+from phyai.models.cosmos3.parallel_cosmos3 import (
+    Cosmos3Context,
+    group_rank_size,
+    uses_cp_attention_layer,
+)
 from phyai.parallel.sequence import SequenceShard
 from phyai_utils_tools.models.cosmos3.positions_cosmos3 import (
     compute_mrope_position_ids_vision as compute_mrope_position_ids_vision,
@@ -58,10 +67,32 @@ def compute_mrope_position_ids_text(
 def _apply_rotary_pos_emb(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(x * cos) + (rotate_half(x) * sin)``. cos/sin broadcast as ``[B,S,1,D]``."""
+    """``(x * cos) + (rotate_half(x) * sin)``. cos/sin broadcast as ``[B,S,1,D]``.
+
+    Ascend uses the catalog's precomputed-rotation row so the generator's
+    per-layer mRoPE hot path can reach ``npu_rotary_mul``. Other devices keep
+    the eager expression, which preserves the CUDA fusion path exactly.
+    """
+    if q.device.type == "npu":
+        return apply_rope_precomputed(q, k, cos, sin, interleave=False)
     q_embed = (q * cos) + (rotate_half(q) * sin)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
+
+
+def _apply_rotary_pos_emb_k(
+    k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    """Rotate K only when the caller discards Q.
+
+    The final UND layer caches K/V for the generator and does not use its
+    attention output. On Ascend, use the catalog's K-only precomputed row so
+    the rotation reaches ``npu_rotary_mul`` once; other devices keep the eager
+    expression used by the standard path.
+    """
+    if k.device.type == "npu":
+        return apply_rope_precomputed_k(k, cos, sin, interleave=False)
+    return (k * cos) + (rotate_half(k) * sin)
 
 
 def prepare_cosmos3_attention(
@@ -297,6 +328,27 @@ class Cosmos3CausalAttention(nn.Module):
         out, _ = self.to_out(out)
         return out, k, v
 
+    def forward_kv(
+        self,
+        hidden_states: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return K/V without running the unused Q path or attention output.
+
+        The final UND layer caches K/V for the generator. Its normalized and
+        rotated Q, causal attention and output projection are discarded, so
+        skip them while keeping the exact K/V computation of ``forward``.
+        """
+        B, S, _ = hidden_states.shape
+        kv = self.qkv_proj.forward_kv(hidden_states)
+        k, v = kv.split([self.k_size, self.v_size], dim=-1)
+        k = k.view(B, S, self.num_local_kv_heads, self.head_dim)
+        v = v.view(B, S, self.num_local_kv_heads, self.head_dim)
+        k = self.norm_k(k)
+        k = _apply_rotary_pos_emb_k(k, freqs_cos, freqs_sin)
+        return k, v
+
 
 class Cosmos3CrossAttention(nn.Module):
     """GEN pathway: visual Q attends to ``cat([K_und, K_gen])``"""
@@ -367,6 +419,25 @@ class Cosmos3CrossAttention(nn.Module):
             backend=attn_backend,
         )
 
+    def _cp_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        attention_context: AttnCtx | None,
+        cp: Cosmos3Context,
+    ) -> torch.Tensor:
+        """Run CP attention with the backend available on this device."""
+        if uses_cp_attention_layer(q.device):
+            # Ascend has no MagiAttention. Gather the full K/V view and reuse
+            # the configured Attention layer, which selects the native
+            # inference operator and falls back to SDPA for gradients.
+            k_all, v_all = cp.gather_kv(k, v, k_und, v_und)
+            return self.attn(q, k_all, v_all, attention_context)
+        return cp.attend(q, k, v, k_und, v_und)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -398,7 +469,7 @@ class Cosmos3CrossAttention(nn.Module):
         ).view_as(k)
         if cp is not None:
             q, k = _apply_rotary_pos_emb(q, k, freqs_cos, freqs_sin)
-            out = cp.attend(q, k, v, k_und, v_und)
+            out = self._cp_attention(q, k, v, k_und, v_und, attention_context, cp)
         else:
             prepare_attention = attention_preparation or prepare_cosmos3_attention
             q, k_all, v_all = prepare_attention(
@@ -465,18 +536,65 @@ class Cosmos3UndDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp" if prefix else "",
         )
 
+    def _attention_and_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        freqs: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        cos, sin = freqs
+        attn_out, k, v = self.self_attn(hidden_states, cos, sin)
+        # Ascend fuses the residual add into the following RMSNorm.
+        if residual.device.type == "npu":
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        else:
+            hidden_states = residual + attn_out
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
+        return self.mlp(hidden_states), residual, k, v
+
     def forward(
         self, hidden_states: torch.Tensor, freqs: tuple[torch.Tensor, torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+        mlp_out, residual, k, v = self._attention_and_mlp(
+            hidden_states, residual, freqs
+        )
+        return residual + mlp_out, k, v
+
+    def forward_with_residual(
+        self,
+        hidden_states: torch.Tensor,
+        freqs: tuple[torch.Tensor, torch.Tensor],
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run one UND layer and return the MLP output, stream, and K/V."""
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        return self._attention_and_mlp(hidden_states, residual, freqs)
+
+    def forward_kv_with_residual(
+        self,
+        hidden_states: torch.Tensor,
+        freqs: tuple[torch.Tensor, torch.Tensor],
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return only K/V for the last UND layer.
+
+        The text model caches K/V and discards the final hidden, so the
+        post-attention norm, MLP, Q normalization, causal attention and output
+        projection are unnecessary for this layer.
+        """
+        if residual is None:
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, _ = self.input_layernorm(hidden_states, residual)
         cos, sin = freqs
-        attn_out, k, v = self.self_attn(hidden_states, cos, sin)
-        hidden_states = residual + attn_out
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + self.mlp(hidden_states)
-        return hidden_states, k, v
+        return self.self_attn.forward_kv(hidden_states, cos, sin)
 
 
 class Cosmos3GenDecoderLayer(nn.Module):
@@ -527,6 +645,39 @@ class Cosmos3GenDecoderLayer(nn.Module):
             prefix=f"{prefix}.mlp" if prefix else "",
         )
 
+    def _attention_and_mlp(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        attention_context: AttnCtx | None,
+        attention_preparation: Cosmos3AttentionPreparation | None,
+        cp: Cosmos3Context | None,
+        sp: SequenceShard | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        attn_out = self.cross_attention(
+            hidden_states,
+            k_und,
+            v_und,
+            freqs_cos,
+            freqs_sin,
+            attention_context,
+            attention_preparation,
+            cp,
+            sp,
+        )
+        # Ascend fuses the residual add into the following RMSNorm.
+        if residual.device.type == "npu":
+            hidden_states, residual = self.post_attention_layernorm(attn_out, residual)
+        else:
+            hidden_states = residual + attn_out
+            residual = hidden_states
+            hidden_states = self.post_attention_layernorm(hidden_states)
+        return self.mlp(hidden_states), residual
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -541,8 +692,9 @@ class Cosmos3GenDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.cross_attention(
+        mlp_out, residual = self._attention_and_mlp(
             hidden_states,
+            residual,
             k_und,
             v_und,
             freqs_cos,
@@ -552,11 +704,44 @@ class Cosmos3GenDecoderLayer(nn.Module):
             cp,
             sp,
         )
-        hidden_states = residual + hidden_states
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + self.mlp(hidden_states)
-        return hidden_states
+        return residual + mlp_out
+
+    def forward_with_residual(
+        self,
+        hidden_states: torch.Tensor,
+        k_und: torch.Tensor,
+        v_und: torch.Tensor,
+        freqs_cos: torch.Tensor,
+        freqs_sin: torch.Tensor,
+        attention_context: AttnCtx | None = None,
+        attention_preparation: Cosmos3AttentionPreparation | None = None,
+        cp: Cosmos3Context | None = None,
+        sp: SequenceShard | None = None,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one GEN layer and return the MLP output plus the residual stream.
+
+        The first layer receives ``residual=None`` and uses its input as the
+        stream. Later layers fuse the previous MLP residual add into their input
+        RMSNorm; the caller finishes the stream with the final MLP output.
+        """
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+        return self._attention_and_mlp(
+            hidden_states,
+            residual,
+            k_und,
+            v_und,
+            freqs_cos,
+            freqs_sin,
+            attention_context,
+            attention_preparation,
+            cp,
+            sp,
+        )
 
 
 class Cosmos3LanguageModel(nn.Module):
@@ -616,9 +801,26 @@ class Cosmos3LanguageModel(nn.Module):
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         hidden = self.embed_tokens(text_ids)
         cached_kv: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for layer in self.layers:
-            hidden, k, v = layer(hidden, freqs)
-            cached_kv.append((k, v))
+        # Ascend keeps the residual stream separate and skips the final layer's
+        # unused post-attention norm and MLP.
+        use_residual_chain = hidden.device.type == "npu"
+        if use_residual_chain:
+            residual = None
+            last = len(self.layers) - 1
+            for index, layer in enumerate(self.layers):
+                if index == last:
+                    k, v = layer.forward_kv_with_residual(
+                        hidden, freqs, residual=residual
+                    )
+                else:
+                    hidden, residual, k, v = layer.forward_with_residual(
+                        hidden, freqs, residual=residual
+                    )
+                cached_kv.append((k, v))
+        else:
+            for layer in self.layers:
+                hidden, k, v = layer(hidden, freqs)
+                cached_kv.append((k, v))
         return cached_kv
 
 
@@ -1109,6 +1311,9 @@ class Cosmos3Transformer(nn.Module):
                 hidden_gen.shape[1], self.tp_rank, self.tp_size, "dense_tp"
             )
             hidden_gen = sp.split(hidden_gen).transpose(0, 1).contiguous()
+        # Ascend folds each MLP residual add into the next input norm and final norm.
+        use_residual_chain = hidden_gen.device.type == "npu"
+        residual = None
         for index, (layer, (k_und, v_und)) in enumerate(
             zip(self.gen_layers, condition.cached_kv, strict=True)
         ):
@@ -1117,19 +1322,36 @@ class Cosmos3Transformer(nn.Module):
                 if condition.attention_contexts is not None
                 else None
             )
-            hidden_gen = layer(
-                hidden_gen,
-                k_und,
-                v_und,
-                freqs_cos,
-                freqs_sin,
-                context,
-                condition.attention_preparation,
-                cp,
-                sp,
-            )
+            if use_residual_chain:
+                hidden_gen, residual = layer.forward_with_residual(
+                    hidden_gen,
+                    k_und,
+                    v_und,
+                    freqs_cos,
+                    freqs_sin,
+                    context,
+                    condition.attention_preparation,
+                    cp,
+                    sp,
+                    residual=residual,
+                )
+            else:
+                hidden_gen = layer(
+                    hidden_gen,
+                    k_und,
+                    v_und,
+                    freqs_cos,
+                    freqs_sin,
+                    context,
+                    condition.attention_preparation,
+                    cp,
+                    sp,
+                )
 
-        hidden_gen = self.norm_moe_gen(hidden_gen)
+        if use_residual_chain and residual is not None:
+            hidden_gen, _ = self.norm_moe_gen(hidden_gen, residual)
+        else:
+            hidden_gen = self.norm_moe_gen(hidden_gen)
         if sp is not None:
             hidden_gen = sp.gather(hidden_gen.transpose(0, 1))
         video_out, _ = self.proj_out(hidden_gen[:, :s_video])

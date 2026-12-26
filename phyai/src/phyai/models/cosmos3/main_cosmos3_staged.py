@@ -1,4 +1,4 @@
-"""Single-GPU Cosmos3 entry with explicit VLM, VAE, and DiT stages."""
+"""Single-accelerator Cosmos3 entry with explicit VLM, VAE, and DiT stages."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from typing import ClassVar
 
 import torch
 
+from phyai.device import parse_device
 from phyai.engine import Engine, Entry, EntryArgs
 from phyai.engine_config import get_engine_config, set_engine_config
 from phyai.layers.quant.active import resolve_quant_plan
@@ -31,9 +32,10 @@ logger = get_logger(__name__)
 
 @dataclass
 class Cosmos3StagedArgs(EntryArgs):
-    """Load weights on CPU; each stage request controls its GPU residency.
+    """Load weights on CPU; each stage request controls its accelerator residency.
 
-    The staged path supports unquantized video/action checkpoints on one GPU.
+    The staged path supports unquantized video/action checkpoints on one
+    CUDA or Ascend NPU device.
     Existing ``cosmos3`` and ``cosmos3_policy`` plugins retain their APIs.
     """
 
@@ -65,8 +67,10 @@ class Cosmos3StagedEntry(Entry):
             raise ValueError("Cosmos3StagedArgs.checkpoint_dir is required")
         checkpoint = Path(args.checkpoint_dir)
         engine = get_engine_config()
-        if torch.device(engine.device.target).type != "cuda":
-            raise ValueError("The Cosmos3 staged entry requires a CUDA device")
+        if parse_device(engine.device.target).type not in {"cuda", "npu"}:
+            raise ValueError(
+                "The Cosmos3 staged entry requires a CUDA or Ascend NPU device"
+            )
         if resolve_quant_plan(checkpoint / "transformer") is not None:
             raise ValueError(
                 "Stage migration currently supports unquantized Cosmos3 weights"
@@ -74,7 +78,8 @@ class Cosmos3StagedEntry(Entry):
         config = args.config or load_config(checkpoint / "transformer", Cosmos3Config)
 
         # Shared layer constructors read the engine device. Restore it even if
-        # loading fails; network weights do not need to visit CUDA during setup.
+        # loading fails; network weights do not need to visit the accelerator
+        # during setup.
         set_engine_config(engine.replace(device=replace(engine.device, target="cpu")))
         try:
             self.transformer = (

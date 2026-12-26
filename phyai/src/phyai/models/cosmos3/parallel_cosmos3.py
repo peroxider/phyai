@@ -31,8 +31,18 @@ class Cosmos3Context:
             spans = torch.stack((starts[:-1], starts[1:]), dim=1)
             self.q_ranges = spans * (shard.width + suffix)
             self.k_ranges = spans * (prompt + shard.tokens + suffix)
-        elif device.type != "cpu":
+        elif device.type not in ("cpu", "npu"):
             raise RuntimeError(f"No Cosmos3 CP attention backend for {device.type}")
+
+    def gather_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        prefix_k: torch.Tensor,
+        prefix_v: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Assemble the full attention key/value view for this CP rank."""
+        return self.shard.gather_kv(k, v, prefix_k, prefix_v)
 
     def attend(
         self,
@@ -42,9 +52,11 @@ class Cosmos3Context:
         prefix_k: torch.Tensor,
         prefix_v: torch.Tensor,
     ) -> torch.Tensor:
-        k, v = self.shard.gather_kv(k, v, prefix_k, prefix_v)
-        if q.device.type == "cpu":
-            # Numerical reference for Gloo tests.
+        k, v = self.gather_kv(k, v, prefix_k, prefix_v)
+        if q.device.type in ("cpu", "npu"):
+            # CPU is the Gloo numerical reference. Ascend has no MagiAttention;
+            # the model normally routes NPU CP through its configured
+            # Attention layer, so this SDPA path is a direct-call fallback.
             return torch.nn.functional.scaled_dot_product_attention(
                 q.transpose(1, 2),
                 k.transpose(1, 2),
@@ -59,6 +71,17 @@ class Cosmos3Context:
             k_ranges=self.k_ranges,
         )
         return out.view_as(q)
+
+
+def uses_cp_attention_layer(device: torch.device) -> bool:
+    """Return whether CP should reuse the model's configured Attention layer.
+
+    Ascend has no MagiAttention. The model gathers the full K/V view and calls
+    its Attention layer, which selects the native inference operator and falls
+    back to SDPA for gradients. CUDA keeps MagiAttention; CPU keeps its SDPA
+    reference path.
+    """
+    return device.type == "npu"
 
 
 def group_rank_size(group: str) -> tuple[int, int]:
@@ -103,4 +126,8 @@ def validate_cosmos3_parallel(
         )
 
 
-__all__ = ["group_rank_size", "validate_cosmos3_parallel"]
+__all__ = [
+    "group_rank_size",
+    "uses_cp_attention_layer",
+    "validate_cosmos3_parallel",
+]

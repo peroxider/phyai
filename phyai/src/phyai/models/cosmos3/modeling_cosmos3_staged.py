@@ -166,6 +166,9 @@ class Cosmos3PackedDiT(nn.Module):
             condition.attention_contexts
         ) != len(model.gen_layers):
             raise ValueError("Provide one attention context per GEN layer")
+        # Ascend folds each MLP residual add into the next input norm and final norm.
+        use_residual_chain = hidden_gen.device.type == "npu"
+        residual = None
         for index, (layer, (key, value)) in enumerate(
             zip(model.gen_layers, condition.cached_kv, strict=True)
         ):
@@ -174,16 +177,32 @@ class Cosmos3PackedDiT(nn.Module):
                 if condition.attention_contexts is not None
                 else None
             )
-            hidden_gen = layer(
-                hidden_gen,
-                key,
-                value,
-                cos,
-                sin,
-                context,
-                condition.attention_preparation,
-            )
-        hidden_gen = model.norm_moe_gen(hidden_gen)
+            if use_residual_chain:
+                hidden_gen, residual = layer.forward_with_residual(
+                    hidden_gen,
+                    key,
+                    value,
+                    cos,
+                    sin,
+                    context,
+                    condition.attention_preparation,
+                    residual=residual,
+                )
+            else:
+                hidden_gen = layer(
+                    hidden_gen,
+                    key,
+                    value,
+                    cos,
+                    sin,
+                    context,
+                    condition.attention_preparation,
+                )
+
+        if use_residual_chain and residual is not None:
+            hidden_gen, _ = model.norm_moe_gen(hidden_gen, residual)
+        else:
+            hidden_gen = model.norm_moe_gen(hidden_gen)
         video_output, _ = model.proj_out(hidden_gen[:, :num_video_tokens])
         velocities = tuple(
             model.unpatchify(tokens, *shape)
