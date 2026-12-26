@@ -95,14 +95,16 @@ class _TensorBackend:
             dist.all_gather_into_tensor(output, x, group=pg)
             return output
         ws = dist.get_world_size(group=pg)
-        stacked = torch.empty(
-            (ws,) + tuple(x.shape),
-            dtype=x.dtype,
-            device=x.device,
-        )
-        dist.all_gather_into_tensor(stacked, x, group=pg)
-        out = stacked.movedim(0, dim).contiguous().flatten(dim, dim + 1)
-        output.copy_(out)
+        # A singleton prefix already has the rank-major order produced by
+        # all_gather. Otherwise transpose directly into the caller's buffer.
+        gathered_shape = (ws * x.size(0), *x.shape[1:])
+        if all(size == 1 for size in x.shape[:dim]):
+            dist.all_gather_into_tensor(output.view(gathered_shape), x, group=pg)
+            return output
+        gathered = x.new_empty(gathered_shape)
+        dist.all_gather_into_tensor(gathered, x, group=pg)
+        stacked = gathered.view(ws, *x.shape)
+        output.unflatten(dim, (ws, x.size(dim))).copy_(stacked.movedim(0, dim))
         return output
 
     def _reduce_scatter(self, pg, *, input, output, dim, reduce_op, **_):

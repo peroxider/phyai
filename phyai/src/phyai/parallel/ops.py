@@ -64,7 +64,7 @@ def _reduce_op_from_int(reduce_op: int) -> dist.ReduceOp:
 def _execute(
     *,
     op: Op,
-    mesh_name: str,
+    mesh: Mesh,
     group: str,
     tensor: Tensor,
     output: Tensor,
@@ -72,7 +72,6 @@ def _execute(
     **kwargs,
 ) -> Tensor:
     """Common dispatch + execute body shared by every primitive."""
-    mesh = resolve_mesh(mesh_name)
     backend = get_dispatcher().select(
         op=op,
         mesh=mesh,
@@ -109,7 +108,7 @@ def _all_reduce_impl(
     output = torch.empty_like(x)
     return _execute(
         op=Op.ALL_REDUCE,
-        mesh_name=mesh_name,
+        mesh=mesh,
         group=group,
         tensor=x,
         output=output,
@@ -170,10 +169,10 @@ def _all_gather_impl(
         return x.clone()
     out_shape = list(x.shape)
     out_shape[dim] *= ws
-    output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    output = x.new_empty(out_shape)
     return _execute(
         op=Op.ALL_GATHER,
-        mesh_name=mesh_name,
+        mesh=mesh,
         group=group,
         tensor=x,
         output=output,
@@ -239,10 +238,10 @@ def _reduce_scatter_impl(
         )
     out_shape = list(x.shape)
     out_shape[dim] //= ws
-    output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
+    output = x.new_empty(out_shape)
     return _execute(
         op=Op.REDUCE_SCATTER,
-        mesh_name=mesh_name,
+        mesh=mesh,
         group=group,
         tensor=x,
         output=output,
@@ -332,7 +331,7 @@ def _all_to_all_op(
     output = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     return _execute(
         op=Op.ALL_TO_ALL,
-        mesh_name=mesh_name,
+        mesh=mesh,
         group=group,
         tensor=x,
         output=output,
@@ -399,7 +398,7 @@ def _broadcast_op(
     output = torch.empty_like(x)
     return _execute(
         op=Op.BROADCAST,
-        mesh_name=mesh_name,
+        mesh=mesh,
         group=group,
         tensor=x,
         output=output,

@@ -70,10 +70,11 @@ def resolve_mesh(arg: "str | Mesh") -> "Mesh":
     bound by :func:`use_mesh` (defaulting to the registered ``"model"``
     mesh).
     """
-    from phyai.parallel.mesh import Mesh as MeshType
+    if not isinstance(arg, str):
+        from phyai.parallel.mesh import Mesh as MeshType
 
-    if isinstance(arg, MeshType):
-        return arg
+        if isinstance(arg, MeshType):
+            return arg
     name = arg if arg != "model" else _default_mesh_name.get()
     if name not in _meshes:
         raise KeyError(
