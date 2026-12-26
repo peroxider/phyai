@@ -1,4 +1,4 @@
-"""Exercise one-layer Cosmos3 inference on the selected device without a checkpoint.
+"""Exercise two-layer Cosmos3 inference on the selected device without a checkpoint.
 
 The CPU run exports a deterministic reference. NPU runs require that reference
 and check model outputs, kernel selection, device residency and graph replay.
@@ -20,7 +20,11 @@ from safetensors.torch import save_file
 import phyai.parallel as parallel
 from phyai.device import bind_device, reject_npu_cpu_fallback
 from phyai.engine_config import EngineConfig, init_engine_config
-from phyai.kernel.bootstrap import resolve_policy, set_kernel_selector
+from phyai.kernel.bootstrap import (
+    get_kernel_selector,
+    resolve_policy,
+    set_kernel_selector,
+)
 from phyai.kernel.registry import build_catalog
 from phyai.kernel.selector import Selector
 from phyai.models.cosmos3 import (
@@ -88,7 +92,9 @@ def build(device):
     set_kernel_selector(selector)
     config = Cosmos3Config(
         hidden_size=512,
-        num_hidden_layers=1,
+        # The non-final UND layer keeps causal attention in the NPU check while
+        # the final layer skips its unused attention output and MLP.
+        num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=128,
@@ -215,11 +221,20 @@ def execute(model, vae, device):
             raise ValueError(f"Invalid output {name}")
     if torch.equal(first[1], second[1]):
         raise ValueError("Unchanged joint action for changed graph inputs")
-    return (
-        {k: v.detach().cpu().contiguous() for k, v in outputs.items()},
-        guards,
-        graph_replays,
-    )
+    copied = {k: v.detach().cpu().contiguous() for k, v in outputs.items()}
+    video = copied["video"]
+    if video.shape != pixels.shape:
+        raise ValueError(
+            f"Decoded video shape {tuple(video.shape)} != input {tuple(pixels.shape)}"
+        )
+    frames = video[0].permute(1, 0, 2, 3)
+    if frames.shape[0] != pixels.shape[2]:
+        raise ValueError("Decoded video lost temporal frames")
+    for i in range(frames.shape[0]):
+        for j in range(i + 1, frames.shape[0]):
+            if torch.equal(frames[i], frames[j]):
+                raise ValueError(f"Decoded video repeats frames {i} and {j}")
+    return copied, guards, graph_replays
 
 
 def validate_kernels(selected, device):
@@ -237,10 +252,19 @@ def validate_kernels(selected, device):
         "channel_l2_norm": "torch.channel_l2_norm",
         "rmsnorm": "ascend.rmsnorm" if device.type == "npu" else "torch.rmsnorm",
     }
+    if device.type == "npu":
+        required["rope_precomputed"] = "ascend.rope_precomputed"
+        required["rope_precomputed_k"] = "ascend.rope_precomputed_k"
+        required["rmsnorm_add"] = "ascend.rmsnorm_add"
     for key, expected in required.items():
         if selected.get(key) != {expected}:
             raise ValueError(f"Expected {expected} for {key}, got {selected.get(key)}")
     return {k: sorted(v) for k, v in selected.items()}
+
+
+# The latent and action gates follow the design tolerances. Decoded video
+# accumulates bf16 rounding through the VAE, so it gets a looser bound.
+_RELATIVE_L2_LIMITS = {"video": 0.05}
 
 
 def compare(outputs, reference):
@@ -257,8 +281,11 @@ def compare(outputs, reference):
         diff = value.float() - ref.float()
         relative = float(diff.norm() / norm)
         rmse = float(diff.square().mean().sqrt())
-        if not relative <= 0.02 or (name.endswith("action") and not rmse <= 0.01):
-            raise ValueError(f"Reference mismatch for {name}: {relative=}, {rmse=}")
+        limit = _RELATIVE_L2_LIMITS.get(name, 0.02)
+        if not relative <= limit or (name.endswith("action") and not rmse <= 0.01):
+            raise ValueError(
+                f"Reference mismatch for {name}: {relative=}, {rmse=}, {limit=}"
+            )
         errors[name] = dict(relative_l2=relative, rmse=rmse)
     return errors
 
@@ -294,9 +321,11 @@ def run(args):
             errors = compare(
                 outputs, {key: source.get_tensor(key) for key in source.keys()}
             )
+        profile = get_kernel_selector().device
         report = dict(
             run_id=args.run_id,
             device=str(device),
+            profile={"vendor": profile.vendor, "arch": profile.arch},
             versions=runtime_versions(device),
             graph_replays=replays,
             kernels=kernels,
@@ -305,7 +334,7 @@ def run(args):
             comparison="cpu_repeat" if device.type == "cpu" else "npu_vs_cpu",
             reference_sha256=hashlib.sha256(args.reference.read_bytes()).hexdigest(),
             errors=errors,
-            scope="synthetic one-layer guarded operators",
+            scope="synthetic two-layer guarded operators",
         )
         args.output.write_text(
             json.dumps(report, allow_nan=False, indent=2) + "\n", encoding="utf-8"

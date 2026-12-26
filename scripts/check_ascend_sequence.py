@@ -10,6 +10,7 @@ import torch.distributed as dist
 
 import phyai.parallel as parallel
 from phyai.device import bind_device, reject_npu_cpu_fallback
+from phyai.kernel.device import probe_device
 from phyai.parallel.config import (
     AttentionParallelConfig,
     DenseParallelConfig,
@@ -17,6 +18,7 @@ from phyai.parallel.config import (
 )
 from phyai.parallel.dist import init_dist
 from phyai.parallel.sequence import SequenceShard
+from phyai.runtime import runtime_versions
 
 
 def check(device: torch.device, world: int, tp: int) -> dict:
@@ -96,7 +98,14 @@ def run(args, world):
         world_size=world, device_type=device.type, device=device, require_launcher=True
     )
     try:
-        report = dict(run_id=args.run_id, **check(device, world, args.tp))
+        profile = probe_device(device)
+        report = dict(
+            run_id=args.run_id,
+            device=str(device),
+            profile={"vendor": profile.vendor, "arch": profile.arch},
+            versions=runtime_versions(device),
+            **check(device, world, args.tp),
+        )
         if dist.get_rank() == 0:
             data = json.dumps(report, allow_nan=False)
             if args.output:
