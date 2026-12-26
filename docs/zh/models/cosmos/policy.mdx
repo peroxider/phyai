@@ -257,7 +257,7 @@ actions = result["action"]
 receipt = result["receipt"]
 ```
 
-`actions` 的形状为 `(4, action_chunk, raw_action_dim)`。重排或拆批时保留原 ID 和种子。回执中 `declared_versions` 来自调用方，请将示例值换成实际版本。`weight_version` 是本地热更新序号，初始为 0。`graph_bucket` 为 `None` 表示本次未用图执行。
+`actions` 的形状为 `(4, action_chunk, raw_action_dim)`。重排或拆批时保留原 ID 和种子。回执中 `declared_versions` 来自调用方，请将示例值换成实际版本。`weight_version` 是本地热更新序号，初始为 0。回执还记录当前设备的 `profile`（厂商与规范化架构）以及并行网格，并在 `runtime_versions` 下保存实际运行时软件栈快照。`graph_bucket` 为 `None` 表示本次未用图执行。
 
 默认使用 UniPC。构建引擎时可在 `Cosmos3PolicyArgs` 中设置 `precompute_unipc=True`，复用求解器系数和时间嵌入。仅需编码像素时可设置 `encode_video=True, decode_video=False`。训练回放使用 `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`，从返回值的 `forward_inputs` 读取联合终态和回放噪声。
 
@@ -304,6 +304,10 @@ python benchmark/cosmos3_policy/bench_parity.py checkpoint cases report.json \
 原生对照需增加 `--native reference`。把形状为 `[N, action_chunk, raw_action_dim]` 的归一化动作以 `action` 为键存入 `reference/action.safetensors`。在 `reference/reference.json` 中写入导出的 `workload` 对象、原生运行的 `run_id` 和 `revision`、动作文件的 `action_sha256`，以及按轮分组的毫秒样本数组 `ms`。两边需使用相同设备、权重、视角、条件和采样器。报告列出各用例与整体 RMSE、配对吞吐比。CPU 测试和样本不足的结果不计入 NPU 验收。
 
 内部对照只加载一次权重。每轮交换两种配置的计时顺序，并分别清空缓存、重新预热。增加 `--measure-denoise` 可单独测量去噪循环。循环耗时包含首步发生的提示词编码，报告也单列其中的编码时间。端到端吞吐测试不启用这些计时点。
+
+原生对照如需比较去噪时延，在 `reference.json` 中增加 `denoise` 数组。每轮一个对象，其中 `loop_ms` 保存该轮每条请求的循环耗时，单位为毫秒。沿用相同的预热次数、输入顺序和计时范围。脚本从原始样本重算中位数。缺少这组数据时仍可比较端到端吞吐。
+
+`denoise_assessment` 单独评估 Q2.1 的时延指标。每个用例的动作 RMSE 都须不超过 0.01。在 NPU 上至少使用 100 个用例，每轮预热至少 20 次，再测至少 1,000 次，共测至少 3 轮。配对变化的 95% 置信区间下界须同时满足去噪 P50 降低 15%、动作块吞吐提升 20%、动作 P95 降低 20%。脚本不推算去噪计算成本。内部消融与原生对照分别标注。
 
 通过 `--eager --no-condition-cache --precompute-unipc` 单测求解器预计算，或仅用 `--eager` 单测条件缓存。重复提示词和变化提示词应分别测量。长度相同且媒体网格一致的提示词可以共享旋转位置编码，只有词元和掩码完全相同时才复用文本注意力的键和值。在应用中，`Cosmos3PolicyArgs(cache_conditions=False)` 可将复用限制在单个请求内。
 
@@ -374,6 +378,8 @@ result = engine.step(single)
 每个命令对应一条轨迹。组内按递增序号提交，保持同组请求路由到同一副本。超时也会占用已开始执行的序号。去重状态仅在进程内有效。重启或环境重置后，协调端需先排空旧请求并发布更大的 `revision`。
 
 # 脚本示例
+
+传入 `--device npu` 可在昇腾 NPU 上运行同样的命令，并通过 `ASCEND_RT_VISIBLE_DEVICES` 选择设备。PyAV 不可用时，rollout 视频保存为 `<out>.pt`。 加上 `--flow-noise-level 0.5` 可运行 Flow SDE 策略 rollout，并把联合 NFT 回放输入保存到 `<out>_forward_inputs.pt`。加上 `--noise-case-id <id>`（可配合 `--weights-version` 和 `--transform-version`）可使用按 case 寻址的确定性噪声，并把回执保存到 `<out>_receipt.json`。
 
 从单张图预测 action：
 

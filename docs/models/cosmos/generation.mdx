@@ -216,7 +216,7 @@ Use `benchmark/bench_cosmos3_generation.py` to compare the two paths. Each case 
 
 ### Compare qualified frame rates including decode
 
-Run the first command on the baseline revision and the second on the revision under test. Set `Q1_REV` and `TEST_REV` to the corresponding code revisions. Use the same host, devices, software environment and parallel settings. The script compares the `--environment-id` labels but cannot verify the physical hardware behind them. To isolate streaming decode, use the same revision twice.
+Run the first command on the baseline revision and the second on the revision under test. Set `Q1_REV` and `TEST_REV` to the corresponding code revisions. Use the same host, devices, software environment and parallel settings. The manifest records the selector's `profile` (vendor and canonical architecture), and the comparison rejects rank reports whose profile differs. Regenerate baselines created before `profile` was added. The `--environment-id` label still carries the rest of the host and software context and is not independently verified. To isolate streaming decode, use the same revision twice.
 
 ```bash
 python benchmark/bench_cosmos3_goodput.py checkpoint results/q1 cases/item-* \
@@ -229,7 +229,7 @@ python benchmark/bench_cosmos3_goodput.py checkpoint results/stream cases/item-*
 
 Each round runs every input once. Use unique video IDs and a single frame rate. Keep the entire baseline directory, including `run.json` and the per-rank reports. Before launching the comparison, the script checks the baseline report digests, inputs, reference files, checkpoint and run settings. Each request contributes the slowest rank's latency. Frames that pass quality checks on every rank count once. Divide the round's qualified frames by total request seconds and device count.
 
-`comparison.json` lists both rates and their relative change by round. On NPUs, warm up with at least 20 requests and measure at least 30 distinct videos per round for three or more rounds. The lower bound of the 95% bootstrap interval for the median gain must reach 15% to pass. An upper bound below 15% fails. An interval spanning the threshold, insufficient samples or a different device type leaves the result pending.
+`comparison.json` lists both rates and their relative change by round, and repeats the matched device, profile, torch version and runtime stack. On NPUs, warm up with at least 20 requests and measure at least 30 distinct videos per round for three or more rounds. The lower bound of the 95% bootstrap interval for the median gain must reach 15% to pass. An upper bound below 15% fails. An interval spanning the threshold, insufficient samples or a different device type leaves the result pending.
 
 ### Replay reference noise
 
@@ -248,9 +248,9 @@ python benchmark/bench_cosmos3_cp.py CHECKPOINT OUTPUT CASE_A CASE_B \
   --device cpu --environment-id cpu-lab --run-id cp-check --max-pixel-error 0
 ```
 
-The script starts torchrun jobs in alternating order. Each of three rounds runs both layouts with 20 warmup requests and 30 timed requests each. Both use eager execution and batched VAE decode. CPU uses Gloo for correctness checks. CUDA needs MagiAttention and enough local devices for twice the product of TP and CFG. NPU context parallelism is currently unavailable.
+The script starts torchrun jobs in alternating order. Each of three rounds runs both layouts with 20 warmup requests and 30 timed requests each. Both use eager execution and batched VAE decode. CPU uses Gloo for correctness checks. CUDA needs MagiAttention and enough local devices for twice the product of TP and CFG. Ascend CP gathers the full K/V view and reuses the configured attention layer.
 
-In `comparison.json`, each request uses the slowest rank's latency. The summary reports the median relative change in round means from CP1 to CP2. Positive latency changes indicate slower requests. Positive memory reductions indicate savings. The two memory metrics use the largest increase in allocated bytes across cases and ranks, measured over a whole request and inside individual GEN forwards during a separate replay. Both include temporary buffers and outputs, so neither isolates activation memory. CPU memory fields are null.
+In `comparison.json`, each request uses the slowest rank's latency. The summary reports the median relative change in round means from CP1 to CP2. Positive latency changes indicate slower requests. Positive memory reductions indicate savings. The two memory metrics use the largest increase in allocated bytes across cases and ranks, measured over a whole request and inside individual GEN forwards during a separate replay. Both include temporary buffers and outputs, so neither isolates activation memory. CPU memory fields are null. The baseline records the matched device, `profile`, torch version and `runtime_versions` stack, and every rank report must repeat them.
 
 ## Measure offline video throughput
 
@@ -304,7 +304,7 @@ torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
 
 Each model process group runs independently. Only timing signals, workload identities and failure summaries cross the control channel. Replica 0 writes `report.json`. Each replica writes samples and receipts under its own output directory. Use fresh directories and retain all shards.
 
-The timer starts when the coordinator releases the ranks after warmup and stops when all ranks finish. It includes input reads, decoding, local quality checks and output writes. The efficiency for R replicas is the aggregate rate of qualified clips divided by R times the single-replica rate. Check `paired_efficiencies`, `efficiency_ci95` and `quality_passed`. CPU runs only test the measurement path.
+The timer starts when the coordinator releases the ranks after warmup and stops when all ranks finish. It includes input reads, decoding, local quality checks and output writes. The efficiency for R replicas is the aggregate rate of qualified clips divided by R times the single-replica rate. Check `paired_efficiencies`, `efficiency_ci95` and `quality_passed`. Baseline and scaled runs must record the same device, `profile`, torch version and `runtime_versions` stack. CPU runs only test the measurement path.
 
 # End-to-end examples
 
@@ -316,6 +316,8 @@ python examples/cosmos3/run_cosmos3.py \
     --prompt "A red sports car driving along a coastal road at sunset." \
     --out .cache/cosmos3_t2v
 ```
+
+Pass `--device npu` to run the same command on Ascend NPU and select devices with `ASCEND_RT_VISIBLE_DEVICES`. When PyAV is unavailable, the decoded video is saved as `<out>.pt` instead of `<out>.mp4`. Pass `--noise-case-id <id>` (with optional `--weights-version` and `--transform-version`) to use case-addressed deterministic noise and save the noise receipt to `<out>.receipt.json`. Add `--return-latents` to save the pre-decode latents to `<out>.latents.pt`.
 
 The same script spreads the run over eight GPUs once you add CFG and tensor parallelism. Eight ranks need eight visible devices, so pick them on the launching process:
 
@@ -349,7 +351,7 @@ python examples/cosmos3/run_cosmos3.py \
     --out .cache/cosmos3_smoke
 ```
 
-The script prints timings for `model_load`, `preprocess`, `inference`, `to_cpu`, and `encode`. `inference` covers the denoising loop and the VAE decode; `encode` is PyAV writing the file.
+The script prints timings for `model_load`, `preprocess`, `inference`, `to_cpu`, and `encode`. `inference` covers the denoising loop and the VAE decode; `encode` is PyAV writing the file, or a tensor save when PyAV is unavailable.
 
 # Multi-GPU execution
 
@@ -459,7 +461,7 @@ if __name__ == "__main__":
 
 ## Context and sequence parallelism
 
-Both generation and policy entries can shard the GEN video sequence. For `attention.cp_size=2`, also set `dense.dp_size=2`. Keep both TP sizes equal. Each CFG branch uses TP × CP ranks. CUDA CP requires MagiAttention. CPU tests use Gloo for numerical checks. Ascend CP is currently disabled. With TP greater than one, you can enable `dense.sequence_parallel=True`. GEN runs eagerly when either form of sharding is active.
+Both generation and policy entries can shard the GEN video sequence. For `attention.cp_size=2`, also set `dense.dp_size=2`. Keep both TP sizes equal. Each CFG branch uses TP × CP ranks. CUDA CP requires MagiAttention. CPU tests use Gloo for numerical checks. Ascend CP gathers the full K/V view and reuses the configured attention layer; gradient runs fall back to SDPA. With TP greater than one, you can enable `dense.sequence_parallel=True`. GEN runs eagerly when either form of sharding is active.
 
 # Full example
 

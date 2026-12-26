@@ -257,7 +257,7 @@ actions = result["action"]
 receipt = result["receipt"]
 ```
 
-The shape of `actions` is `(4, action_chunk, raw_action_dim)`. Keep the original IDs and seed when reordering or splitting the batch. Replace the example version strings with your own. The receipt copies them into `declared_versions`. The local update counter `weight_version` starts at zero. A `graph_bucket` of `None` indicates eager execution.
+The shape of `actions` is `(4, action_chunk, raw_action_dim)`. Keep the original IDs and seed when reordering or splitting the batch. Replace the example version strings with your own. The receipt copies them into `declared_versions`. The local update counter `weight_version` starts at zero. The receipt also records the active device `profile` (its vendor and canonical architecture) next to the parallel mesh, and snapshots the actual runtime stack under `runtime_versions`. A `graph_bucket` of `None` indicates eager execution.
 
 UniPC is the default solver. Set `precompute_unipc=True` in `Cosmos3PolicyArgs` to reuse solver coefficients and time embeddings. To encode pixels without decoding video, set `encode_video=True, decode_video=False`. For training replay, call `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`. Its `forward_inputs` contain the joint endpoint and replay noise.
 
@@ -304,6 +304,10 @@ The default baseline uses PhyAI eager execution with cross-request condition cac
 For a native comparison, add `--native reference`. Save the native normalized `action` tensor of shape `[N, action_chunk, raw_action_dim]` in `reference/action.safetensors`. In `reference/reference.json`, include the exported object as `workload`, the native `run_id` and `revision`, the file SHA-256 as `action_sha256`, and one array of measured milliseconds per round as `ms`. Keep the native device, weights, camera view, conditioning and sampler identical. The report gives per-case and aggregate RMSE and the paired throughput ratio. CPU runs and reduced sample counts do not qualify for NPU acceptance.
 
 For internal comparisons, both variants use the same loaded weights. Each round reverses the timing order and warms both variants from empty caches. Use `--measure-denoise` for separate timing passes. The solver loop includes any prompt encoding performed on its first step. The report also gives the nested prompt time. Throughput samples exclude this instrumentation.
+
+To compare denoising latency with a native run, add a `denoise` array to `reference.json`. Each round needs one object with a `loop_ms` array of per-request loop durations in milliseconds. Match the warmup, input order and timing boundaries. The script recomputes medians from the samples. Without these samples you can still compare end-to-end throughput.
+
+The separate `denoise_assessment` covers the Q2.1 latency criteria. Each case must have action RMSE at most 0.01. On NPUs, use at least 100 cases and three rounds with at least 20 warmups and 1,000 measurements each. The lower bounds of the paired 95% intervals must show at least 15% lower denoising P50, 20% higher action chunk throughput and 20% lower action P95. The report identifies internal and native baselines separately. It does not estimate denoising compute cost.
 
 Use `--eager --no-condition-cache --precompute-unipc` to isolate solver precomputation, or `--eager` alone to isolate condition caching. Measure repeated and changing prompts separately. Prompts of equal length on the same media grid can share rotary embeddings. Only identical prompt tokens and masks can reuse the text keys and values. In an application, `Cosmos3PolicyArgs(cache_conditions=False)` limits reuse to the current request.
 
@@ -374,6 +378,8 @@ result = engine.step(single)
 Submit one trajectory per command. Route each group to one replica and increase its sequence number for every command. Once execution starts, the sequence stays consumed even on timeout. Deduplication state lives in memory. After a restart or environment reset, the coordinator must drain old work and publish a higher `revision`.
 
 # Script examples
+
+Pass `--device npu` to run the same commands on Ascend NPU and select devices with `ASCEND_RT_VISIBLE_DEVICES`. When PyAV is unavailable, the rollout video is saved as `<out>.pt`. Pass `--flow-noise-level 0.5` to run the Flow SDE policy rollout and save joint NFT replay inputs to `<out>_forward_inputs.pt`. Pass `--noise-case-id <id>` (with optional `--weights-version` and `--transform-version`) to use case-addressed deterministic noise and save the receipt to `<out>_receipt.json`.
 
 Predict an action from a single image:
 
