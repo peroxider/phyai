@@ -22,7 +22,6 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
-from torch.utils._python_dispatch import TorchDispatchMode
 
 from phyai.engine import EngineArgs, EngineCore
 from phyai.engine_config import (
@@ -32,9 +31,11 @@ from phyai.engine_config import (
     OuterParallelConfig,
     ParallelConfig,
 )
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3 import Cosmos3Args
 from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest
-from phyai.runtime import NoisePlan
+import phyai.parallel.ops as parallel_ops
+from phyai.runtime import NoisePlan, runtime_versions
 
 
 def read_case(folder: Path, *, max_pixel_error: float | None = None):
@@ -179,31 +180,44 @@ def quality(
     return rows
 
 
-class CollectiveInventory(TorchDispatchMode):
-    """Visible collective payloads. Graph-internal and vendor workspaces are opaque."""
+class CollectiveInventory:
+    """Visible collective payloads. Graph-internal and vendor workspaces are opaque.
+
+    PhyAI's eager path calls the backend directly rather than going through a
+    ``phyai::`` custom op, so recording only dispatcher-visible custom ops misses
+    eager HCCL traffic. Wrap the shared execute point instead; both eager and
+    captured custom-op calls pass through it once.
+    """
 
     def __init__(self):
-        super().__init__()
         self.ops = {}
+        self._original = None
 
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        result = func(*args, **(kwargs or {}))
-        if func.namespace == "phyai" and func._schema.name in (
-            "phyai::all_gather",
-            "phyai::all_reduce",
-            "phyai::reduce_scatter",
-            "phyai::broadcast",
-            "phyai::all_to_all",
-        ):
+    def __enter__(self):
+        original = parallel_ops._execute
+        self._original = original
+
+        def execute(**kwargs):
+            result = original(**kwargs)
+            name = "phyai::" + kwargs["op"].value
             row = self.ops.setdefault(
-                func._schema.name,
+                name,
                 dict(calls=0, input_bytes=0, output_bytes=0, max_output_bytes=0),
             )
             row["calls"] += 1
-            row["input_bytes"] += args[0].nbytes
+            row["input_bytes"] += kwargs["tensor"].nbytes
             row["output_bytes"] += result.nbytes
             row["max_output_bytes"] = max(row["max_output_bytes"], result.nbytes)
-        return result
+            return result
+
+        parallel_ops._execute = execute
+        return self
+
+    def __exit__(self, *exc):
+        if self._original is not None:
+            parallel_ops._execute = self._original
+        self._original = None
+        return False
 
 
 def storage_bytes(tensors):
@@ -294,9 +308,12 @@ def run(core, args, cases):
     device = core.device
     backend = torch.get_device_module(device)
     vae = core.entry.vae
+    profile = probe_device(device)
     report = {
         "device": str(device),
+        "profile": {"vendor": profile.vendor, "arch": profile.arch},
         "torch": str(torch.__version__),
+        "runtime_versions": runtime_versions(device),
         "world_size": world,
         "rank": rank,
         "cases": [
@@ -313,8 +330,12 @@ def run(core, args, cases):
         "max_pixel_error": args.max_pixel_error,
         "rounds": [],
     }
+    capture_inventories = []
     for i in range(args.warmup):
-        core.step(cases[i % len(cases)][0])
+        with CollectiveInventory() as inventory:
+            core.step(cases[i % len(cases)][0])
+        capture_inventories.append(inventory.ops)
+    report["capture_collectives"] = capture_inventories
     backend.synchronize()
     for round_index in range(args.rounds):
         samples = []

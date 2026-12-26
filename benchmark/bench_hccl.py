@@ -1,7 +1,9 @@
 """Run with torchrun --standalone --nproc-per-node=2 benchmark/bench_hccl.py.
 
 Repeat with eight ranks. Payload is the full tensor before scatter or after
-gather. Native calls reuse buffers. PhyAI timings include output allocation.
+gather. Native calls allocate or clone their result like PhyAI does. For
+all_reduce the in-place native timing is also reported for context, but the
+verdict compares like-for-like out-of-place calls.
 """
 
 from __future__ import annotations
@@ -19,7 +21,9 @@ import torch.distributed as dist
 
 import phyai.parallel as parallel
 from phyai.device import bind_device, get_device_backend, reject_npu_cpu_fallback
+from phyai.kernel.device import probe_device
 from phyai.parallel.dist import init_dist
+from phyai.runtime import runtime_versions
 
 
 def measure(call, device: torch.device, iterations: int) -> float:
@@ -54,22 +58,32 @@ def benchmark(
         dtype=torch.float32,
         device=device,
     )
-    y = x.new_empty(count // world if op == "reduce_scatter" else count)
     if op == "all_reduce":
+        inplace_x = x.clone()
 
         def native():
-            dist.all_reduce(x)
-            return x
+            out = x.clone()
+            dist.all_reduce(out)
+            return out
+
+        def native_inplace():
+            dist.all_reduce(inplace_x)
+            return inplace_x
+
     elif op == "all_gather":
 
         def native():
-            dist.all_gather_into_tensor(y, x)
-            return y
+            out = x.new_empty(count)
+            dist.all_gather_into_tensor(out, x)
+            return out
+
     elif op == "reduce_scatter":
 
         def native():
-            dist.reduce_scatter_tensor(y, x)
-            return y
+            out = x.new_empty(count // world)
+            dist.reduce_scatter_tensor(out, x)
+            return out
+
     else:
         raise ValueError(op)
 
@@ -117,24 +131,29 @@ def benchmark(
         raise RuntimeError(
             f"{op} failed correctness at {mib} MiB in iterations {failed}"
         )
-    # Repeated in-place native reductions must not overflow.
-    x.zero_()
     samples = []
     for index in range(rounds):
+        if op == "all_reduce":
+            inplace_x.fill_(rank + 1)
+            inplace_s = measure(native_inplace, device, iterations)
+        else:
+            inplace_s = None
         if index % 2:
             engine_s = measure(engine, device, iterations)
             native_s = measure(native, device, iterations)
         else:
             native_s = measure(native, device, iterations)
             engine_s = measure(engine, device, iterations)
-        samples.append(
-            dict(
-                native_first=index % 2 == 0,
-                native_mib_s=mib / native_s,
-                phyai_mib_s=mib / engine_s,
-                ratio=native_s / engine_s,
-            )
+        sample = dict(
+            native_first=index % 2 == 0,
+            native_mib_s=mib / native_s,
+            phyai_mib_s=mib / engine_s,
+            ratio=native_s / engine_s,
         )
+        if inplace_s is not None:
+            sample["native_inplace_mib_s"] = mib / inplace_s
+            sample["ratio_to_inplace_native"] = inplace_s / engine_s
+        samples.append(sample)
     ratios = [s["ratio"] for s in samples]
     ratio = median(ratios)
     eligible = (
@@ -160,7 +179,7 @@ def benchmark(
             if interval[1] < 0.90
             else "inconclusive"
         )
-    return dict(
+    result = dict(
         op=op,
         ranks=world,
         mib=mib,
@@ -176,6 +195,14 @@ def benchmark(
         verdict=verdict,
         passed={"pass": True, "fail": False}.get(verdict),
     )
+    if op == "all_reduce":
+        result["native_inplace_mib_s"] = median(
+            s["native_inplace_mib_s"] for s in samples
+        )
+        result["ratio_to_inplace_native"] = median(
+            s["ratio_to_inplace_native"] for s in samples
+        )
+    return result
 
 
 def main():
@@ -184,6 +211,12 @@ def main():
         "--cpu-smoke",
         action="store_true",
         help="Gloo correctness only, no HCCL verdict",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=5,
+        help="paired measurement rounds per size (default: 5)",
     )
     parser.add_argument("--run-id", default=os.getenv("TORCHELASTIC_RUN_ID"))
     parser.add_argument("--output", type=Path)
@@ -205,13 +238,23 @@ def run(args, world, device):
         if dist.get_backend() != expected:
             raise RuntimeError(f"{expected} process group required")
         parallel.init(parallel.ParallelConfig(), device=device)
+        profile = probe_device(device)
+        versions = runtime_versions(device)
         rows = []
         for op in ("all_reduce", "all_gather", "reduce_scatter"):
             for mib in (1,) if args.cpu_smoke else (1, 32, 256):
                 row = benchmark(
-                    op, mib, device, iterations=3 if args.cpu_smoke else 100
+                    op,
+                    mib,
+                    device,
+                    iterations=3 if args.cpu_smoke else 100,
+                    rounds=3 if args.cpu_smoke else args.rounds,
                 )
                 row["run_id"] = args.run_id
+                row["device"] = str(device)
+                row["profile"] = {"vendor": profile.vendor, "arch": profile.arch}
+                row["torch"] = str(torch.__version__)
+                row["runtime_versions"] = dict(versions)
                 rows.append(row)
                 if dist.get_rank() == 0:
                     print(json.dumps(row, allow_nan=False), flush=True)

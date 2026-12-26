@@ -21,12 +21,14 @@ import numpy as np
 import torch
 from safetensors.torch import load_file
 
+from phyai.kernel.device import probe_device
+
 from phyai import EngineArgs, EngineConfig
 from phyai.engine import EngineCore
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
 from phyai.models.cosmos3.requests_cosmos3_policy import Cosmos3ActionRequest
 from phyai.models.cosmos3.sampler_unipc import resolve_use_karras_sigmas
-from phyai.runtime import NoisePlan
+from phyai.runtime import NoisePlan, runtime_versions
 from phyai.utils.profile import NoOpProfiler, get_profiler, set_profiler
 
 if __package__:
@@ -280,6 +282,21 @@ def run_engines(args, cases, spec):
             for case in cases:
                 response = core.step(case)
                 check_receipt(case, response["receipt"], spec)
+                receipt = response["receipt"]
+                if (
+                    receipt["settings"]["device"].split(":")[0]
+                    != args.device.split(":")[0]
+                    or receipt["parallel"] != dict(tp=1, cfg=1, cp=1, sp=False)
+                    or receipt["solver"]["precomputed"]
+                    != scheduler.unipc_factory.precompute
+                    or (
+                        not scheduler.runner.use_cuda_graph
+                        and receipt["graph_bucket"] is not None
+                    )
+                ):
+                    raise ValueError(
+                        "Execution differs from the B=1 benchmark configuration"
+                    )
                 pixels = case.cond_video_pixels
                 expected_frames = 0 if pixels is None else pixels.shape[2]
                 if scheduler.encode_first_frame_only:
@@ -355,15 +372,18 @@ def compare(cases, actual, reference, times, baseline):
     error = (actual.double() - reference.double()).square()
     rows = error.mean(dim=(1, 2)).sqrt().tolist()
     rmse = error.mean().sqrt().item()
-    times = np.asarray(times, dtype=float)
-    baseline = np.asarray(baseline, dtype=float)
+    times = np.asarray(times)
+    baseline = np.asarray(baseline)
     if (
         times.ndim != 2
         or times.shape != baseline.shape
         or not times.size
+        or times.dtype.kind not in "iuf"
+        or baseline.dtype.kind not in "iuf"
         or any(not np.isfinite(t).all() or np.any(t <= 0) for t in (times, baseline))
     ):
         raise ValueError("Expected matching finite positive latency samples")
+    times, baseline = times.astype(float), baseline.astype(float)
     ratios = (baseline.mean(axis=1) / times.mean(axis=1)).tolist()
     p95 = (
         1 - np.percentile(times, 95, axis=1) / np.percentile(baseline, 95, axis=1)
@@ -383,6 +403,72 @@ def compare(cases, actual, reference, times, baseline):
         action_p95_reduction_95=median_interval(p95),
         baseline_chunks_s=(1000 / baseline.mean(axis=1)).tolist(),
         measured_chunks_s=(1000 / times.mean(axis=1)).tolist(),
+    )
+
+
+def loop_samples(report, spec):
+    samples = np.asarray([row["loop_ms"] for row in report["denoise"]])
+    if (
+        samples.shape != (spec["rounds"], spec["repeats"])
+        or samples.dtype.kind not in "iuf"
+        or not np.isfinite(samples).all()
+        or np.any(samples <= 0)
+    ):
+        raise ValueError("Expected one positive finite loop time per measured request")
+    return samples
+
+
+def assess_denoise(spec, metrics, measured, base, native):
+    """Assess the latency alternative of Q2.1, without inferring compute cost."""
+    intervals = {
+        "throughput_ratio": metrics["throughput_ratio_95"],
+        "action_p95_reduction": metrics["action_p95_reduction_95"],
+        "loop_p50_reduction": None,
+    }
+    thresholds = dict(
+        throughput_ratio=1.20, action_p95_reduction=0.20, loop_p50_reduction=0.15
+    )
+    reasons = []
+    if not measured["denoise"] or "denoise" not in base:
+        reasons.append("Missing paired solver loop samples")
+    else:
+        actual = loop_samples(measured, spec)
+        reference = loop_samples(base, spec)
+        decreases = (
+            1 - np.median(actual, axis=1) / np.median(reference, axis=1)
+        ).tolist()
+        interval = median_interval(decreases)
+        intervals["loop_p50_reduction"] = interval
+        metrics.update(
+            loop_p50_reduction=float(np.median(decreases)),
+            round_loop_p50_reductions=decreases,
+            loop_p50_reduction_95=interval,
+        )
+    if spec["device"].split(":")[0] != "npu":
+        reasons.append("Ascend measurements required")
+    if (
+        len(spec["case_ids"]) < 100
+        or spec["rounds"] < 3
+        or spec["warmup"] < 20
+        or spec["repeats"] < 1000
+    ):
+        reasons.append("Need 100 cases, 20 warmups and 3 rounds of 1000 requests")
+    status = "pending"
+    if metrics["over_tolerance"]:
+        status = "fail"
+        reasons.append("Per-case action RMSE exceeds 0.01")
+    elif not reasons:
+        if all(1 + intervals[k][0] >= 1 + limit for k, limit in thresholds.items()):
+            status = "pass"
+        elif any(1 + intervals[k][1] < 1 + limit for k, limit in thresholds.items()):
+            status = "fail"
+        else:
+            reasons.append("Paired interval crosses a threshold")
+    return dict(
+        status=status,
+        baseline="native" if native else "internal_ablation",
+        thresholds=thresholds,
+        reasons=reasons,
     )
 
 
@@ -414,11 +500,14 @@ def main():
     )
     args = parser.parse_args()
     if (
-        min(args.warmup, args.repeats, args.rounds) < 1
+        not args.run_id.strip()
+        or min(args.warmup, args.repeats, args.rounds) < 1
         or not np.isfinite(args.flow_shift)
         or args.flow_shift <= 0
     ):
-        parser.error("Timing counts and flow shift must be positive")
+        parser.error(
+            "Provide a run ID, positive timing counts and a positive flow shift"
+        )
     cases = read_cases(args.cases)
     spec = workload(args, cases)
     if args.workload_only:
@@ -428,24 +517,20 @@ def main():
         return
     if args.native:
         reference, base = read_native(args.native, spec)
+        if np.asarray(base["ms"]).shape != (args.rounds, args.repeats):
+            raise ValueError("Native latency sample count differs from the workload")
+        if base["run_id"] == args.run_id:
+            raise ValueError("Use distinct native and PhyAI run IDs")
+        if args.measure_denoise and "denoise" in base:
+            loop_samples(base, spec)
     results = run_engines(args, cases, spec)
     if not args.native:
         reference, base = results["baseline"]
     actual, measured = results["measured"]
-    if spec["request_sha256"] != digest(args.cases / "request.json") or spec[
-        "inputs_sha256"
-    ] != digest(args.cases / "input.safetensors"):
-        raise ValueError("Case files changed during the benchmark")
+    if workload(args, cases) != spec:
+        raise ValueError("Case files or checkpoint changed during the benchmark")
     metrics = compare(cases, actual, reference, measured["ms"], base["ms"])
-    if args.measure_denoise and not args.native:
-        decreases = [
-            1 - m["loop_p50_ms"] / b["loop_p50_ms"]
-            for m, b in zip(measured["denoise"], base["denoise"], strict=True)
-        ]
-        metrics.update(
-            loop_p50_reduction=float(np.median(decreases)),
-            loop_p50_reduction_95=median_interval(decreases),
-        )
+    denoise = assess_denoise(spec, metrics, measured, base, bool(args.native))
     verdict = "internal_ablation"
     if args.native:
         verdict = "insufficient_evidence"
@@ -459,17 +544,21 @@ def main():
             lo, hi = metrics["throughput_ratio_95"]
             verdict = (
                 "fail"
-                if metrics["rmse"] > 0.01 or hi < 0.95
+                if metrics["over_tolerance"] or hi < 0.95
                 else "pass"
                 if lo >= 0.95
                 else "inconclusive"
             )
+    profile = probe_device(args.device)
     report = dict(
         run_id=args.run_id,
+        profile={"vendor": profile.vendor, "arch": profile.arch},
         torch=str(torch.__version__),
+        runtime_versions=runtime_versions(args.device),
         workload=spec,
         baseline="native" if args.native else "phyai_eager",
         verdict=verdict,
+        denoise_assessment=denoise,
         metrics=metrics,
         reference=base,
         measured=measured,

@@ -21,6 +21,8 @@ import torch
 import torch.distributed as dist
 
 from phyai.engine import EngineCore
+from phyai.kernel.device import probe_device
+from phyai.runtime import runtime_versions
 
 if __package__:
     from .bench_cosmos3_generation import (
@@ -81,13 +83,16 @@ def workload_manifest(args):
         raise ValueError(
             "Scaling requires one fixed shape, prompt length, rate and solver"
         )
+    profile = probe_device(args.device)
     spec = dict(
         layout=layouts[0],
         count=len(cases),
         checkpoint_sha256=checkpoint_digest(args.checkpoint),
         environment_id=args.environment_id,
         torch=str(torch.__version__),
+        runtime_versions=runtime_versions(args.device),
         device=args.device,
+        profile={"vendor": profile.vendor, "arch": profile.arch},
         dtype="torch.bfloat16",
         tp=args.tp,
         cp=args.cp,
@@ -174,6 +179,10 @@ def summarize(run_id, shards, windows, baseline):
         window["worker_seconds"] = total * window["wall_s"]
     result = dict(
         run_id=run_id,
+        device=spec.get("device"),
+        profile=spec.get("profile"),
+        torch=spec.get("torch"),
+        runtime_versions=spec.get("runtime_versions"),
         replica_size=width,
         total_workers=total,
         shards=shards,

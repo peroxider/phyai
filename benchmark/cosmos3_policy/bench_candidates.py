@@ -29,9 +29,10 @@ from phyai.engine_config import (
     EngineConfig,
     ParallelConfig,
 )
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
 from phyai.models.cosmos3.requests_cosmos3_policy import Cosmos3ActionRequest
-from phyai.runtime import NoisePlan
+from phyai.runtime import NoisePlan, runtime_versions
 
 
 def requests_for_cases(metadata: dict, tensors: dict[str, torch.Tensor]):
@@ -373,9 +374,11 @@ def main():
                 for _ in range(args.rounds)
             ]
             metrics = ("condition_reduction", "throughput_gain", "action_max_abs_error")
+        profile = probe_device(config.device.target)
         report = {
             "run_id": args.run_id,
             "receipt_ablation": args.receipt_ablation,
+            "profile": {"vendor": profile.vendor, "arch": profile.arch},
             "topology": {
                 "world_size": world,
                 "tp": args.tp,
@@ -383,6 +386,7 @@ def main():
                 "sp": args.sp,
             },
             "torch": str(torch.__version__),
+            "runtime_versions": runtime_versions(config.device.target),
             "device": str(config.device.target),
             "warmup": args.warmup,
             "repeats": args.repeats,

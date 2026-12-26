@@ -11,6 +11,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from phyai.kernel.device import probe_device
+from phyai.runtime import runtime_versions
+
 if __package__:
     from .bench_cosmos3_cp import launch, valid_quality
     from .bench_cosmos3_generation import read_case
@@ -63,12 +66,15 @@ def manifest(args):
         )
     if len({case["fps"] for case in cases}) != 1:
         raise ValueError("Use one frame rate per frame throughput comparison")
+    profile = probe_device(args.device)
     return dict(
         cases=cases,
         checkpoint_sha256=checkpoint_digest(args.checkpoint),
         environment_id=args.environment_id,
         device=args.device,
+        profile={"vendor": profile.vendor, "arch": profile.arch},
         torch=str(torch.__version__),
+        runtime_versions=runtime_versions(args.device),
         parallel={k: getattr(args, k) for k in ("tp", "cfg", "cp", "sp")},
         warmup=args.warmup,
         rounds=args.rounds,
@@ -98,7 +104,9 @@ def load_ranks(folder, record):
             data["rank"] != rank
             or data["world_size"] != world
             or data["device"].split(":")[0] != spec["device"]
+            or data.get("profile") != spec.get("profile")
             or data["torch"] != spec["torch"]
+            or data.get("runtime_versions") != spec.get("runtime_versions")
             or data["quality_passed"] is not True
             or data["warmup"] != spec["warmup"]
             or data["max_pixel_error"] != spec["max_pixel_error"]
@@ -201,6 +209,10 @@ def compare(record, measured, baseline):
         run_id=record["run_id"],
         baseline_revision=prior["revision"],
         revision=record["revision"],
+        device=spec["device"],
+        profile=spec["profile"],
+        torch=spec["torch"],
+        runtime_versions=spec.get("runtime_versions"),
         baseline_options=prior["options"],
         options=record["options"],
         metric=metric,

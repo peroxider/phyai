@@ -23,7 +23,9 @@ import torch
 
 from phyai.engine import Engine, EngineArgs
 from phyai.engine_config import EngineConfig
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
+from phyai.runtime import runtime_versions
 from phyai.server.deployment import DeploymentConfig
 from phyai.server.scheduling import SchedulingConfig
 from phyai.server.worker_supervisor import WorkerSupervisorConfig
@@ -298,8 +300,12 @@ def main():
         reasons.append("Internal serial reference only")
     if len({offset for _, offset in events}) < 2:
         reasons.append("All requests arrived at the same time")
+    profile = probe_device(args.device)
     report = dict(
         run_id=args.run_id,
+        profile={"vendor": profile.vendor, "arch": profile.arch},
+        torch=str(torch.__version__),
+        runtime_versions=runtime_versions(args.device),
         reference=source,
         reference_workload=spec,
         trace_sha256=trace_sha256,

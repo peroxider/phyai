@@ -136,6 +136,8 @@ def replay(args, requests, mode, window):
     elapsed = drained - measured
     latency = [s["total_ms"] for s in samples]
     report = dict(
+        profile=receipts[0].get("profile"),
+        runtime_versions=receipts[0].get("runtime_versions"),
         parallel=receipts[0]["parallel"],
         load_s=ready - start,
         warmup_s=measured - ready,
@@ -162,6 +164,8 @@ def compare(reference, output):
             "dtype",
             "declared_versions",
             "weight_version",
+            "profile",
+            "runtime_versions",
         ):
             if row[key] != ref[key]:
                 raise ValueError(f"Unpaired replay: {key}")
@@ -261,6 +265,7 @@ def main():
         tensor_sha256=tensor_sha256,
         windows=windows,
         comparison=summarize(windows),
+        torch=str(torch.__version__),
     )
     args.output.write_text(
         json.dumps(report, allow_nan=False, indent=2) + "\n", encoding="utf-8"

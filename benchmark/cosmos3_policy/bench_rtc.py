@@ -22,7 +22,9 @@ import torch
 from safetensors.torch import load_file
 
 from phyai import DeploymentConfig, Engine, EngineArgs, EngineConfig, SchedulingConfig
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
+from phyai.runtime import runtime_versions
 from phyai.server.worker_supervisor import WorkerSupervisorConfig
 
 if __package__:
@@ -242,10 +244,13 @@ def main():
     scheduling = SchedulingConfig(
         deadline_replicas=() if args.shared else (0,), reserved_deadline_slots=16
     )
+    profile = probe_device(args.device)
     report = {
         "run_id": args.run_id,
         "scope": "service",
+        "profile": {"vendor": profile.vendor, "arch": profile.arch},
         "torch": str(torch.__version__),
+        "runtime_versions": runtime_versions(args.device),
         "device": args.device,
         "period_ms": args.period_ms,
         "budget_ms": args.budget_ms,

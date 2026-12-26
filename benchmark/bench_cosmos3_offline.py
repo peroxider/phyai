@@ -22,7 +22,9 @@ import torch
 from safetensors.torch import save_file
 
 from phyai.engine import Engine
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.configuration_cosmos3 import Cosmos3WanVAEConfig
+from phyai.runtime import runtime_versions
 from phyai.server.deployment import DeploymentConfig
 from phyai.server.lifecycle import EngineUnavailableError
 from phyai.server.scheduling import SchedulingConfig
@@ -412,9 +414,12 @@ def main():
         windows.append(window)
     check_checkpoint(args)
     comparison = compare(windows)
+    profile = probe_device(args.device)
     report = dict(
         run_id=args.run_id,
+        profile={"vendor": profile.vendor, "arch": profile.arch},
         torch=torch.__version__,
+        runtime_versions=runtime_versions(args.device),
         config={
             k: v
             for k, v in vars(args).items()

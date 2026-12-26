@@ -18,8 +18,10 @@ import torch
 
 from phyai.engine import EngineArgs, EngineCore
 from phyai.engine_config import EngineConfig
+from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
 from phyai.models.cosmos3.weights_cosmos3 import update_key
+from phyai.runtime import runtime_versions
 from phyai.weights import iter_checkpoint_tensors
 
 if __package__:
@@ -143,12 +145,15 @@ def main():
             args.rounds,
             args.hash_content,
         )
+        profile = probe_device(core.entry.scheduler.device)
         report.update(
             run_id=args.run_id,
             scope="local_receiver",
+            profile={"vendor": profile.vendor, "arch": profile.arch},
             device=str(core.entry.scheduler.device),
             source=str(source),
             torch=str(torch.__version__),
+            runtime_versions=runtime_versions(core.entry.scheduler.device),
             warmup=args.warmup,
             repeats=args.repeats,
             rounds=args.rounds,

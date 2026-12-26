@@ -72,6 +72,8 @@ def collect(folder, workload, cp, repeats):
             or data["rank"] != rank
             or data["torch"] != spec["torch"]
             or data["device"].split(":")[0] != spec["device"]
+            or data.get("profile") != spec["profile"]
+            or data.get("runtime_versions") != spec.get("runtime_versions")
             or data["warmup"] != spec["warmup"]
             or data["quality_passed"] is not True
             or data["max_pixel_error"] != spec["max_pixel_error"]
@@ -264,6 +266,9 @@ def main():
     report = dict(
         run_id=args.run_id,
         baseline=workload,
+        device=workload["spec"]["device"],
+        profile=workload["spec"]["profile"],
+        runtime_versions=workload["spec"].get("runtime_versions"),
         repeats=args.repeats,
         max_pixel_error=args.max_pixel_error,
         scope="whole request latency and GEN allocator growth including temporary workspaces",
