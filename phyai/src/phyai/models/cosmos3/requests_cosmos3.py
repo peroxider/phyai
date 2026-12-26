@@ -56,6 +56,39 @@ class Cosmos3T2VRequest:
         self.validate_initial_noise()
 
 
+def prompt_length(mask: torch.Tensor) -> int:
+    """Return the common active length of a host-side prompt mask."""
+    if mask.ndim != 2 or min(mask.shape) < 1:
+        raise ValueError("Text prefill requires a nonempty batch and prompt")
+    if torch.all(mask == 1):
+        return mask.size(1)
+    if not torch.all((mask == 0) | (mask == 1)):
+        raise ValueError("The text mask must contain only zero and one")
+    lengths = mask.bool().sum(dim=1)
+    length = int(lengths[0])
+    if length < 1 or not torch.all(lengths == length):
+        raise ValueError("Cosmos3 requires identical nonzero real text lengths")
+    return length
+
+
+def compact_text_ids(
+    ids: torch.Tensor, mask: torch.Tensor, *, right_padding_only: bool = False
+) -> torch.Tensor:
+    """Pack valid tokens in prompt order before causal attention and mRoPE."""
+    if ids.ndim != 2 or mask.shape != ids.shape:
+        raise ValueError("Text IDs and mask must have matching [B,S] shapes")
+    mask = mask.detach().cpu()
+    length = prompt_length(mask)
+    if length == ids.size(1):
+        return ids
+    if mask[:, :length].bool().all():
+        return ids[:, :length].contiguous()
+    if right_padding_only:
+        raise ValueError("Cosmos3 text masks must use right padding")
+    columns = mask.nonzero(as_tuple=True)[1].reshape(ids.size(0), length)
+    return ids.gather(1, columns.contiguous().to(ids.device))
+
+
 def clean_frame_index(
     frames: list[int], video: torch.Tensor, condition: torch.Tensor | None
 ) -> slice | torch.Tensor:

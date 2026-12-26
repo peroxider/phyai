@@ -23,7 +23,10 @@ from phyai.models.cosmos3.modeling_cosmos3 import (
     Cosmos3Transformer,
     cosmos3_weight_remap,
 )
-from phyai.models.cosmos3.parallel_cosmos3 import validate_cosmos3_parallel
+from phyai.models.cosmos3.parallel_cosmos3 import (
+    replica_agreement,
+    validate_cosmos3_parallel,
+)
 from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest
 from phyai.models.cosmos3.scheduler_cosmos3 import Cosmos3T2VScheduler
 from phyai.models.cosmos3.batching_cosmos3 import Cosmos3BatchAdapter
@@ -56,6 +59,7 @@ class Cosmos3Args(EntryArgs):
     stream_vae_decode: bool = False
     return_latents: bool = False
     batch_vae_decode: bool = False
+    gen_mlp_chunk_size: int | None = None
 
 
 def _should_load_sound(args: Cosmos3Args, config: Cosmos3Config) -> bool:
@@ -93,6 +97,7 @@ class Cosmos3Entry(Entry):
         self.avae: Cosmos3AVAESoundDecoder | None = None
         self.scheduler: Cosmos3T2VScheduler | None = None
         self.return_latents = False
+        self.gen_mlp_chunk_size: int | None = None
 
     def setup(self, args: Cosmos3Args) -> None:  # type: ignore[override]
         """Build the transformer + VAE (+ AVAE), load weights, warm the scheduler."""
@@ -107,6 +112,14 @@ class Cosmos3Entry(Entry):
         device = eng.device.target
         dtype = eng.device.params_dtype
 
+        # Chunk boundaries determine the number of TP collectives per layer.
+        with replica_agreement(device, "generation MLP chunk size") as metadata:
+            limit = args.gen_mlp_chunk_size
+            if limit is not None and (type(limit) is not int or limit < 1):
+                raise ValueError("gen_mlp_chunk_size must be a positive integer")
+            metadata["gen_mlp_chunk_size"] = limit
+        self.gen_mlp_chunk_size = limit
+
         # Transformer config: explicit override > checkpoint folder.
         config = (
             args.config
@@ -118,7 +131,7 @@ class Cosmos3Entry(Entry):
         # the model constructors below need no standalone register_mesh shim.
         with use_quant_plan(resolve_quant_plan(ckpt / "transformer")):
             self.transformer = Cosmos3Transformer(
-                config, params_dtype=dtype, device=device
+                config, params_dtype=dtype, device=device, gen_mlp_chunk_size=limit
             ).eval()
         load_pretrained(
             self.transformer,
@@ -201,6 +214,7 @@ class Cosmos3Entry(Entry):
                     out["receipt"],
                     stream_vae_decode=self.scheduler.vae_runner.stream_decode,
                     batch_vae_decode=self.scheduler.vae_runner.batch_decode,
+                    gen_mlp_chunk_size=self.gen_mlp_chunk_size,
                     **self.scheduler.runner.execution_receipt(self.scheduler.cfg_size),
                 )
             return result

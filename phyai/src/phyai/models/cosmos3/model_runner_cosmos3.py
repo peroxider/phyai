@@ -16,6 +16,7 @@ from phyai.utils.profile import event_scope
 from phyai.runtime import runtime_versions
 from phyai.runtime.model_runner import ModelRunner
 from phyai.layers.attention.nocache.base import AttnCtx
+from phyai.parallel.sequence import SequenceShard
 from phyai.models.cosmos3.modeling_cosmos3 import (
     Cosmos3Condition,
     Cosmos3Transformer,
@@ -31,6 +32,30 @@ from phyai.models.cosmos3.model_runner_attention_cosmos3 import (
 )
 
 logger = get_logger(__name__)
+
+
+class Cosmos3ExecutionInfo:
+    """Share runtime provenance across denoisers while keeping receipts independent."""
+
+    def __init__(self, transformer: Cosmos3Transformer, device: torch.device):
+        self.transformer = transformer
+        self.device = device
+        self._versions: dict[str, str | None] | None = None
+
+    def receipt(self, cfg_size: int) -> dict[str, object]:
+        profile = probe_device(self.device)
+        if self._versions is None:
+            self._versions = runtime_versions(self.device)
+        return {
+            "profile": {"vendor": profile.vendor, "arch": profile.arch},
+            "runtime_versions": dict(self._versions),
+            "parallel": {
+                "tp": self.transformer.tp_size,
+                "cp": self.transformer.cp_size,
+                "sp": self.transformer.sequence_parallel,
+                "cfg": cfg_size,
+            },
+        }
 
 
 class Cosmos3T2VRunner(ModelRunner):
@@ -64,7 +89,8 @@ class Cosmos3T2VRunner(ModelRunner):
         self._rope_cache: RoPECache = {}
         self._embedding_times: torch.Tensor | None = None
         self._time_embeddings: torch.Tensor | None = None
-        self._runtime_versions: dict[str, str | None] | None = None
+        self.execution = Cosmos3ExecutionInfo(transformer, self.device)
+        self.graph_replays = 0
         self.graph_bucket: dict[str, Any] | None = None
         self._condition_cache: OrderedDict[tuple, tuple[Cosmos3Condition, int]] = (
             OrderedDict()
@@ -118,25 +144,17 @@ class Cosmos3T2VRunner(ModelRunner):
         self._condition_specs.clear()
         self._condition_revisions.clear()
         self.graph_bucket = None
+        self.graph_replays = 0
 
     def close(self) -> None:
         self.invalidate_cache()
 
     def execution_receipt(self, cfg_size: int) -> dict[str, object]:
         """Report the mesh and runtime stack, including eager graph fallback."""
-        profile = probe_device(self.device)
-        if self._runtime_versions is None:
-            self._runtime_versions = runtime_versions(self.device)
         return {
+            **self.execution.receipt(cfg_size),
             "graph_bucket": self.graph_bucket,
-            "profile": {"vendor": profile.vendor, "arch": profile.arch},
-            "runtime_versions": dict(self._runtime_versions),
-            "parallel": {
-                "tp": self.transformer.tp_size,
-                "cp": self.transformer.cp_size,
-                "sp": self.transformer.sequence_parallel,
-                "cfg": cfg_size,
-            },
+            "graph_replays": self.graph_replays,
         }
 
     def invalidate_cache(self) -> None:
@@ -272,6 +290,7 @@ class Cosmos3T2VRunner(ModelRunner):
         num_layers: int,
         attention_contexts: tuple[AttnCtx, ...] | None,
         attention_preparation: Cosmos3AttentionPreparation | None,
+        video_shard: SequenceShard | None = None,
         **inputs: torch.Tensor,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         condition = Cosmos3Condition(
@@ -285,6 +304,7 @@ class Cosmos3T2VRunner(ModelRunner):
             sound_len=sound_len,
             attention_contexts=attention_contexts,
             attention_preparation=attention_preparation,
+            video_shard=video_shard,
         )
         return self.transformer(
             inputs["hidden_states"],
@@ -318,6 +338,7 @@ class Cosmos3T2VRunner(ModelRunner):
         sound_latents: torch.Tensor | None = None,
         sound_noisy_mask: torch.Tensor | None = None,
         sound_fps: float | None = None,
+        action_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """One transformer forward for ``branch``, reusing its cached UND condition.
 
@@ -326,6 +347,8 @@ class Cosmos3T2VRunner(ModelRunner):
         :meth:`Cosmos3Transformer.forward`). The auxiliary token lengths are derived
         from the latents so the condition's GEN positions match.
         """
+        if action_only and action_latents is None:
+            raise ValueError("Action-only output requires action latents")
         action_len = action_latents.shape[1] if action_latents is not None else 0
         sound_len = sound_latents.shape[1] if sound_latents is not None else 0
         cond = self.condition(
@@ -339,7 +362,8 @@ class Cosmos3T2VRunner(ModelRunner):
             sound_fps=sound_fps,
             batch_size=hidden_states.shape[0],
         )
-        # CP has rank-local query lengths. SP uses collectives inside each block.
+        # CP has rank-local query lengths; its all-gathers are captured by the
+        # graph. SP keeps collectives inside each block and remains eager.
         local_sequence = (
             self.transformer.cp_size > 1 or self.transformer.sequence_parallel
         )
@@ -347,7 +371,7 @@ class Cosmos3T2VRunner(ModelRunner):
         # path eager until each graph can own an independent batched plan.
         use_cuda_graph = (
             self.use_cuda_graph
-            and not local_sequence
+            and not self.transformer.sequence_parallel
             and supports_graph(hidden_states.device)
             and hidden_states.shape[0] == 1
         )
@@ -425,7 +449,9 @@ class Cosmos3T2VRunner(ModelRunner):
                 num_layers=len(cond.cached_kv),
                 attention_contexts=cond.attention_contexts,
                 attention_preparation=cond.attention_preparation,
+                video_shard=cond.video_shard,
             )
+            before = graph.num_replays
             output = graph.forward(
                 forward,
                 inputs,
@@ -437,20 +463,26 @@ class Cosmos3T2VRunner(ModelRunner):
                     cond.sound_len,
                     attention_key,
                     attention_preparation,
+                    cond.video_shard,
                 ),
             )
-            if self.graph_bucket is None:
-                self.graph_bucket = {
-                    "batch": hidden_states.shape[0],
-                    "video_shape": list(cond.video_shape),
-                    "action_len": action_len,
-                    "sound_len": sound_len,
-                    "dtype": str(hidden_states.dtype),
-                    "text_tokens": {},
-                }
-            self.graph_bucket["text_tokens"][branch] = cond.cached_kv[0][0].shape[1]
+            if graph.num_replays > before:
+                self.graph_replays += graph.num_replays - before
+                if self.graph_bucket is None:
+                    self.graph_bucket = {
+                        "batch": hidden_states.shape[0],
+                        "video_shape": list(cond.video_shape),
+                        "action_len": action_len,
+                        "sound_len": sound_len,
+                        "dtype": str(hidden_states.dtype),
+                        "text_tokens": {},
+                    }
+                self.graph_bucket["text_tokens"][branch] = cond.cached_kv[0][0].shape[1]
             # UniPC keeps previous velocities; subsequent graph replays must not
             # overwrite these tensors or the other CFG branch's output.
+            if action_only:
+                # Reuse the joint graph without capturing a second terminal bucket.
+                return output[1].clone()
             if isinstance(output, tuple):
                 return tuple(tensor.clone() for tensor in output)
             return output.clone()
@@ -465,7 +497,8 @@ class Cosmos3T2VRunner(ModelRunner):
             action_noisy_mask=action_noisy_mask,
             sound_latents=sound_latents,
             sound_noisy_mask=sound_noisy_mask,
+            action_only=action_only,
         )
 
 
-__all__ = ["Cosmos3T2VRunner"]
+__all__ = ["Cosmos3ExecutionInfo", "Cosmos3T2VRunner"]

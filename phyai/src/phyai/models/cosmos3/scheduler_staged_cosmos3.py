@@ -13,6 +13,7 @@ import torch
 from phyai.runtime.noise import NoiseBatch
 from phyai.device import get_device_backend, supports_graph
 from phyai.models.cosmos3.modeling_cosmos3 import Cosmos3Transformer
+from phyai.models.cosmos3.model_runner_cosmos3 import Cosmos3ExecutionInfo
 from phyai.models.cosmos3.model_runner_staged_cosmos3 import (
     Cosmos3DiTRunner,
     Cosmos3VLMRunner,
@@ -69,6 +70,7 @@ class Cosmos3StagedScheduler(Scheduler):
         self.device = torch.device(device)
         self.config = transformer.config
         self.dtype = transformer.proj_in.weight.dtype
+        self.execution = Cosmos3ExecutionInfo(transformer, self.device)
         self.flow_shift = flow_shift
         self.use_karras_sigmas = use_karras_sigmas
         self.warmup_runs = warmup_runs
@@ -206,21 +208,25 @@ class Cosmos3StagedScheduler(Scheduler):
 
     @torch.inference_mode()
     def prefill(self, request: Cosmos3VLMRequest) -> dict[str, int]:
+        self.vlm.close()
         self.rollout.close()
         self.dit.close()
 
         def run() -> dict[str, int]:
-            kv = self.vlm.forward(
-                request.text_ids.to(self.device), request.text_mask.to(self.device)
-            )
+            kv = self.vlm.forward(request.text_ids, request.text_mask)
             return {"text_tokens": kv[0][0].shape[1], "layers": len(kv)}
 
-        return self.execute_stage(
-            "vlm",
-            lambda: self.vlm.stage(self.device),
-            run,
-            self.vlm.offload if request.offload_after else None,
-        )
+        try:
+            return self.execute_stage(
+                "vlm",
+                lambda: self.vlm.stage(self.device),
+                run,
+                self.vlm.offload if request.offload_after else None,
+            )
+        except BaseException:
+            # A warmup or the final offload can fail after KV was populated.
+            self.vlm.close()
+            raise
 
     @torch.inference_mode()
     def encode(self, request: Cosmos3EncodeRequest) -> tuple[torch.Tensor, ...]:
@@ -435,10 +441,14 @@ class Cosmos3StagedScheduler(Scheduler):
         graph_enabled = (
             batch == 1 and supports_graph(self.device) and self.dit.use_cuda_graph
         )
+        rollout = self.use_rollout_graph and graph_enabled
+        graph = self.rollout.graph if rollout else self.dit.graph
+        before = graph.num_replays
 
         def finish(result: dict[str, object]) -> dict[str, object]:
             if planned is not None:
-                result["receipt"] = planned.receipt(
+                replays = graph.num_replays - before
+                receipt = planned.receipt(
                     solver={
                         "name": "UniPC",
                         "steps": request.num_inference_steps,
@@ -450,18 +460,24 @@ class Cosmos3StagedScheduler(Scheduler):
                     mode="staged",
                     domain_id=request.domain_id,
                     framework_compat=self.framework_compat,
+                    time_embedding_dtype=str(
+                        self.dit.transformer.time_embedder.linear_1.weight.dtype
+                    ),
                 )
-                result["receipt"]["graph_bucket"] = (
+                receipt.update(self.execution.receipt(cfg_size=1))
+                receipt["graph_replays"] = replays
+                receipt["graph_bucket"] = (
                     {
-                        "scope": "rollout" if self.use_rollout_graph else "dit",
+                        "scope": "rollout" if rollout else "dit",
                         "shapes": [list(shape) for shape in shapes],
                         "text_tokens": self.vlm.cached_kv[0][0].shape[1],
                         "steps": request.num_inference_steps,
                         "dtype": str(self.dtype),
                     }
-                    if graph_enabled
+                    if replays
                     else None
                 )
+                result["receipt"] = receipt
             return result
 
         roles = (
@@ -471,7 +487,7 @@ class Cosmos3StagedScheduler(Scheduler):
                 x.to(self.device, self.dtype) for x in request.video_role_embeddings
             )
         )
-        if self.use_rollout_graph and graph_enabled:
+        if rollout:
             result = self.sample_rollout(
                 request,
                 latent,

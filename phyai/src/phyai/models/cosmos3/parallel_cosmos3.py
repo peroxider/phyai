@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import torch
 
 from phyai.engine_config import ParallelConfig
-from phyai.parallel import default_mesh
+from phyai.parallel import all_gather, default_mesh
 from phyai.parallel.sequence import SequenceShard
 
 
@@ -95,6 +100,37 @@ def group_rank_size(group: str) -> tuple[int, int]:
     return mesh.group_rank(group), mesh.group_size(group)
 
 
+@contextmanager
+def replica_agreement(
+    device: torch.device | str, subject: str
+) -> Iterator[dict[str, object]]:
+    """All participating ranks must validate and agree before leaving this scope.
+
+    Only wrap local work. A rank that fails validation still joins the same
+    fixed-size collective as its peers, before any rank publishes a result.
+    """
+    metadata: dict[str, object] = {}
+    if group_rank_size("world")[1] == 1:
+        yield metadata
+        return
+    error = None
+    try:
+        yield metadata
+        payload = json.dumps((subject, metadata), sort_keys=True, allow_nan=False)
+        signature = list(hashlib.sha256(payload.encode()).digest())
+    except BaseException as exc:
+        # Cooperative cancellation must cast a rejection too. Propagate the
+        # original exception once peers have received the vote.
+        error = exc
+        signature = [-1] * 32
+    local = torch.tensor([signature], dtype=torch.int32, device=device)
+    signatures = all_gather(local, group="world", dim=0)
+    if error is not None:
+        raise error
+    if not torch.equal(signatures, local.expand_as(signatures)):
+        raise RuntimeError(f"Replica ranks rejected or disagreed on the {subject}")
+
+
 def validate_cosmos3_parallel(
     parallel: ParallelConfig, replica_world_size: int | None = None
 ) -> None:
@@ -128,6 +164,7 @@ def validate_cosmos3_parallel(
 
 __all__ = [
     "group_rank_size",
+    "replica_agreement",
     "uses_cp_attention_layer",
     "validate_cosmos3_parallel",
 ]

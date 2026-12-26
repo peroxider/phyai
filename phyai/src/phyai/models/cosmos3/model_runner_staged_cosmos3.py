@@ -15,6 +15,7 @@ from phyai.models.cosmos3.modeling_cosmos3 import (
     Cosmos3AttentionPreparation,
     compute_mrope_position_ids_text,
 )
+from phyai.models.cosmos3.requests_cosmos3 import compact_text_ids
 from phyai.models.cosmos3.modeling_cosmos3_staged import Cosmos3PackedDiT
 from phyai.models.cosmos3.model_runner_graph_cosmos3 import Cosmos3CudaGraphRunner
 from phyai.models.cosmos3.model_runner_fusion_cosmos3 import Cosmos3AttentionFusion
@@ -73,41 +74,16 @@ class Cosmos3VLMRunner(ModelRunner):
         self, text_ids: torch.Tensor, text_mask: torch.Tensor
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Replace the prefill state using an equally right-padded text batch."""
-        if text_ids.ndim != 2 or text_mask.shape != text_ids.shape:
-            raise ValueError("Text IDs and mask must have matching [B,S] shapes")
-        if min(text_ids.shape) < 1:
-            raise ValueError("Text prefill requires a nonempty batch and prompt")
         mask = text_mask.detach().cpu()
-        if not torch.all((mask == 0) | (mask == 1)):
-            raise ValueError("The text mask must contain only zero and one")
-        lengths = mask.sum(dim=1).long()
-        real_length = int(lengths[0])
-        if real_length < 1 or not torch.all(lengths == real_length):
-            raise ValueError("Cosmos3 requires identical nonzero real text lengths")
-        expected = torch.arange(mask.shape[1]).unsqueeze(0) < lengths.unsqueeze(1)
-        if not torch.equal(mask.bool(), expected):
-            raise ValueError("Cosmos3 text masks must use right padding")
-
-        ids = text_ids.to(self.device)
+        ids = compact_text_ids(text_ids, mask, right_padding_only=True).to(self.device)
         language_model = self.transformer.language_model
         if language_model.embed_tokens.weight.device != ids.device:
             raise RuntimeError(
                 "Stage UND weights on the execution device before prefill"
             )
-        positions, _ = compute_mrope_position_ids_text(real_length, temporal_offset=0)
-        if real_length < ids.shape[1]:
-            positions = torch.cat(
-                (
-                    positions,
-                    torch.zeros(3, ids.shape[1] - real_length, dtype=torch.long),
-                ),
-                dim=1,
-            )
+        positions, _ = compute_mrope_position_ids_text(ids.size(1), temporal_offset=0)
         positions = positions.unsqueeze(1).expand(-1, ids.shape[0], -1)
-        full_kv = language_model(ids, self.frequencies(positions))
-        self.cached_kv = [
-            (key[:, :real_length], value[:, :real_length]) for key, value in full_kv
-        ]
+        self.cached_kv = language_model(ids, self.frequencies(positions))
         self.text_mask = mask.clone()
         return self.cached_kv
 

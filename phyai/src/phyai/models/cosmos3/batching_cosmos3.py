@@ -7,7 +7,7 @@ from dataclasses import fields, replace
 
 import torch
 
-from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest
+from phyai.models.cosmos3.requests_cosmos3 import Cosmos3T2VRequest, prompt_length
 from phyai.models.cosmos3.requests_cosmos3_policy import Cosmos3ActionRequest
 
 Request = Cosmos3ActionRequest | Cosmos3T2VRequest
@@ -43,9 +43,14 @@ class Cosmos3BatchAdapter:
                     return None
                 key.append((value.shape, value.dtype))
                 if field.name in ("text_mask", "neg_text_mask"):
-                    key.append(int(value.sum()))
+                    try:
+                        key.append(prompt_length(value))
+                    except ValueError:
+                        # Validate a malformed prompt outside the shared batch.
+                        return None
             else:
-                key.append(value)
+                # In particular, False and 0.0 must not match weight version 0.
+                key.append((type(value), value))
         return tuple(key)
 
     def merge(self, requests: list[Request]) -> Request:
@@ -71,14 +76,22 @@ class Cosmos3BatchAdapter:
             return value
 
         receipt = result["receipt"]
-        if len(receipt["case_ids"]) != count:
+        ids = receipt["case_ids"]
+        streams = receipt["noise"]["streams"]
+        if len(ids) != count or any(
+            len(s["sha256"]) != count for s in streams.values()
+        ):
             raise ValueError("Unexpected Cosmos3 receipt count")
+        # Slice before copying so a long Flow SDE trace does not copy every
+        # other row's fingerprints once per output.
         outputs = []
         for i in range(count):
             item = {k: row(v, i) for k, v in result.items() if k != "receipt"}
-            item["receipt"] = deepcopy(receipt)
-            item["receipt"]["case_ids"] = [receipt["case_ids"][i]]
-            for stream in item["receipt"]["noise"]["streams"].values():
-                stream["sha256"] = [stream["sha256"][i]]
+            noise = dict(receipt["noise"])
+            noise["streams"] = {
+                name: dict(stream, sha256=[stream["sha256"][i]])
+                for name, stream in streams.items()
+            }
+            item["receipt"] = deepcopy(dict(receipt, case_ids=[ids[i]], noise=noise))
             outputs.append(item)
         return outputs

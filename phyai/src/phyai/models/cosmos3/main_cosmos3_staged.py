@@ -92,6 +92,11 @@ class Cosmos3StagedEntry(Entry):
             if args.framework_compat:
                 # The public generation path evaluates the timestep MLP in FP32.
                 self.transformer.time_embedder.to(dtype=torch.float32)
+                # Casting the weights does not change the linear layers' out_dtype;
+                # keep the whole MLP FP32 rather than mixing FP32 weights with a
+                # BF16 output contract.
+                self.transformer.time_embedder.linear_1.out_dtype = torch.float32
+                self.transformer.time_embedder.linear_2.out_dtype = torch.float32
             report = load_pretrained(
                 self.transformer,
                 checkpoint / "transformer",
