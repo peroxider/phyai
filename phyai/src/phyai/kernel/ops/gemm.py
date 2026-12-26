@@ -180,6 +180,23 @@ def _torch_dense(facts, params):
     return dense
 
 
+def _torch_dense_fp32(facts, params):
+    """Prepare an FP32 linear that preserves FP32 accumulation."""
+
+    import torch
+    import torch.nn.functional as F
+
+    from phyai.kernel.call import torch_dtype
+
+    out_dtype = torch_dtype(str(facts.lookup("dtype.output")))
+
+    def dense(layer, x, bias):
+        output = F.linear(x, layer.weight, bias)
+        return output if output.dtype == out_dtype else output.to(out_dtype)
+
+    return dense
+
+
 def _humming(facts, params):
     from phyai.layers.linear.backends.humming import prepare
 
@@ -401,6 +418,24 @@ def register(catalog: Catalog) -> None:
             },
         ),
         # Torch.
+        Impl(
+            kernel_id="torch.gemm.fp32",
+            op="gemm",
+            priority=Priority.REFERENCE + 1,
+            reference=True,
+            when=all_of(
+                quant.format.in_({"bf16", "fp16"}),
+                quant.layout.is_none(),
+                dtype.input == "fp32",
+                dtype.weight == "fp32",
+                dtype.output.in_({"bf16", "fp16", "fp32"}),
+            ),
+            prepare=_torch_dense_fp32,
+            metadata={
+                "package": "torch",
+                "note": "FP32 linear with FP32 accumulation (time-embedding MLPs)",
+            },
+        ),
         Impl(
             kernel_id="torch.gemm.bf16",
             op="gemm",
