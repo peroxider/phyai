@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -31,6 +33,11 @@ class Cosmos3ShardManifest:
             or not 0 <= self.rank < self.world_size
         ):
             raise ValueError("Invalid Cosmos3 shard version or placement")
+        if any(
+            not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+            for value in (self.layout_sha256, self.content_sha256)
+        ):
+            raise ValueError("Invalid Cosmos3 shard digest")
 
 
 def local_shard(shards: tuple[Cosmos3ShardManifest, ...]) -> Cosmos3ShardManifest:
@@ -95,18 +102,42 @@ def _blocks(tensor: torch.Tensor, limit: int):
             yield from _blocks(tensor[start : start + rows], limit)
 
 
-def content_sha256(parameters: dict[str, torch.Tensor]) -> str:
+def _tensor_sha256(name: str, tensor: torch.Tensor) -> tuple[str, bytes]:
+    if tensor.device.type == "npu":
+        torch.npu.set_device(tensor.device)
     digest = hashlib.sha256()
-    for name, tensor in sorted(parameters.items()):
-        digest.update(
-            json.dumps(
-                [name, str(tensor.dtype), list(tensor.shape)], separators=(",", ":")
-            ).encode()
+    digest.update(
+        json.dumps(
+            [name, str(tensor.dtype), list(tensor.shape)], separators=(",", ":")
+        ).encode()
+        + b"\n"
+    )
+    # Larger slices amortize device-to-host copies for multi-gigabyte shards.
+    for block in _blocks(tensor, (64 << 20) // tensor.element_size()):
+        digest.update(block)
+    return name, digest.digest()
+
+
+def content_sha256(parameters: dict[str, torch.Tensor]) -> str:
+    """Return a deterministic SHA-256 tree digest of all parameter content.
+
+    Leaves are computed in parallel; the root binds each sorted parameter name
+    to its leaf digest. This keeps validation cryptographic while avoiding a
+    single serial SHA-256 stream over multi-gigabyte shards.
+    """
+    names = sorted(parameters)
+    if not names:
+        return hashlib.sha256().hexdigest()
+    workers = min(8, len(names))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        leaves = dict(pool.map(_tensor_sha256, names, (parameters[n] for n in names)))
+    root = hashlib.sha256()
+    for name in names:
+        root.update(
+            json.dumps([name, leaves[name].hex()], separators=(",", ":")).encode()
             + b"\n"
         )
-        for block in _blocks(tensor, (8 << 20) // tensor.element_size()):
-            digest.update(block)
-    return digest.hexdigest()
+    return root.hexdigest()
 
 
 @torch.no_grad()
@@ -116,6 +147,7 @@ def validate_update(
     *,
     hash_content: bool = False,
     expected_shard: Cosmos3ShardManifest | None = None,
+    batch_finite_checks: bool = False,
 ) -> Cosmos3WeightReceipt:
     if not session.seen:
         raise RuntimeError("Cosmos3 update did not load any transformer weights")
@@ -132,7 +164,37 @@ def validate_update(
         version,
         hash_content=hash_content,
         expected_shard=expected_shard,
+        batch_finite_checks=batch_finite_checks,
     )
+
+
+def _finite_checks(tensors: list[torch.Tensor], *, batch: bool) -> list[torch.Tensor]:
+    """Batch small contiguous destinations without copying large projections."""
+    if not batch:
+        return [torch.isfinite(t).all() for t in tensors]
+
+    def check(group: list[torch.Tensor]) -> torch.Tensor:
+        return torch.isfinite(group[0] if len(group) == 1 else torch.cat(group)).all()
+
+    results = []
+    groups: dict[torch.dtype, list[torch.Tensor]] = {}
+    sizes: dict[torch.dtype, int] = {}
+    limit = 1 << 20
+    for tensor in tensors:
+        if tensor.nbytes >= limit or not tensor.is_contiguous():
+            results.append(torch.isfinite(tensor).all())
+            continue
+        dtype = tensor.dtype
+        group = groups.setdefault(dtype, [])
+        size = sizes.get(dtype, 0)
+        if size + tensor.nbytes > limit or len(group) == 128:
+            results.append(check(group))
+            group.clear()
+            size = 0
+        group.append(tensor.view(-1))
+        sizes[dtype] = size + tensor.nbytes
+    results.extend(check(group) for group in groups.values())
+    return results
 
 
 @torch.no_grad()
@@ -143,6 +205,7 @@ def verify_loaded_shard(
     *,
     hash_content: bool,
     expected_shard: Cosmos3ShardManifest | None,
+    batch_finite_checks: bool = False,
 ) -> Cosmos3WeightReceipt:
     """Check packed destinations after either loader has run its post-load hooks."""
     if not report.loaded or report.missing or report.unexpected:
@@ -160,9 +223,10 @@ def verify_loaded_shard(
         )
         name = parameters[id(param)]
         if name not in destinations and param.is_floating_point():
-            checks.setdefault(param.device, []).append(torch.isfinite(param).all())
+            checks.setdefault(param.device, []).append(param)
         destinations[name] = param
-    for device, results in checks.items():
+    for device, tensors in checks.items():
+        results = _finite_checks(tensors, batch=batch_finite_checks)
         if not torch.stack(results).all().item():
             raise ValueError(f"Nonfinite Cosmos3 weights on {device}")
     rank = dist.get_rank() if dist.is_initialized() else 0

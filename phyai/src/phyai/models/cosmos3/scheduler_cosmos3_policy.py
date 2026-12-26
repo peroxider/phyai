@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import torch
@@ -115,18 +116,48 @@ class Cosmos3PolicyScheduler(Scheduler):
         )
 
     @torch.no_grad()
+    def encode_observation(
+        self, request: Cosmos3ActionRequest
+    ) -> tuple[torch.Tensor, int]:
+        """Encode policy pixels and return the number of frames sent to the VAE."""
+        if request.cond_video_pixels is None:
+            raise ValueError("Expected policy observation pixels")
+        if self.vae_runner is None:
+            raise RuntimeError(
+                "Cosmos3PolicyScheduler requires a VAE to encode "
+                "cond_video_pixels, but no VAE was provided at construction."
+            )
+        with event_scope("cosmos3.policy_observation_encode"):
+            pixels = request.cond_video_pixels
+            first_only = self.encode_first_frame_only and self.can_encode_first_frame(
+                request
+            )
+            if first_only:
+                pixels = pixels[:, :, :1]
+            encoded_frames = pixels.shape[2]
+            encoded = self.vae_runner.encode(pixels)
+            if first_only:
+                # Wan encodes the first frame independently. Both solvers
+                # read only the clean positions from this conditioning view.
+                encoded = encoded.expand(-1, -1, request.video_shape[0], -1, -1)
+        return encoded, encoded_frames
+
+    @torch.no_grad()
     def step(
         self,
         request: Cosmos3ActionRequest,
         *,
         decode_video: bool = False,
         prepared: Cosmos3Condition | None = None,
+        return_video: bool = True,
     ) -> dict[str, object]:
         """Joint video+action denoising for the three action modes.
 
         By default each rank uses the reference NumPy RandomState sequence.
         A noise plan selects independent per-case streams. Recording is on
         by default and mandatory for Flow SDE and paired policy commands.
+        Set return_video=False for action-only UniPC consumption. Decoding
+        and forward dynamics always retain the complete video.
         """
         if not self._ready:
             raise RuntimeError("call setup() before step().")
@@ -142,28 +173,8 @@ class Cosmos3PolicyScheduler(Scheduler):
 
         encoded_frames = 0
         if request.cond_video_latents is None and request.cond_video_pixels is not None:
-            if self.vae_runner is None:
-                raise RuntimeError(
-                    "Cosmos3PolicyScheduler requires a VAE to encode "
-                    "cond_video_pixels, but no VAE was provided at construction."
-                )
-            import dataclasses
-
-            with event_scope("cosmos3.policy_observation_encode"):
-                pixels = request.cond_video_pixels
-                first_only = (
-                    self.encode_first_frame_only
-                    and self.can_encode_first_frame(request)
-                )
-                if first_only:
-                    pixels = pixels[:, :, :1]
-                encoded_frames = pixels.shape[2]
-                encoded = self.vae_runner.encode(pixels)
-                if first_only:
-                    # Wan encodes the first frame independently. Both solvers
-                    # read only the clean positions from this conditioning view.
-                    encoded = encoded.expand(-1, -1, request.video_shape[0], -1, -1)
-            request = dataclasses.replace(request, cond_video_latents=encoded)
+            encoded, encoded_frames = self.encode_observation(request)
+            request = replace(request, cond_video_latents=encoded)
 
         dev, dt = self.device, self.dtype
         t_lat, h_lat, w_lat = request.video_shape
@@ -303,8 +314,11 @@ class Cosmos3PolicyScheduler(Scheduler):
                 request.guidance_scale,
             )
 
+        keep_video = return_video or decode_video or action_clean
+        last_step = len(uni_v.timesteps) - 1
+
         def predict(branch, ids, mask, tval, embedding):
-            return self.runner.forward(
+            velocity = self.runner.forward(
                 branch,
                 video,
                 tval,
@@ -317,7 +331,9 @@ class Cosmos3PolicyScheduler(Scheduler):
                 action_latents=action,
                 action_domain_id=domain,
                 action_noisy_mask=action_mask,
+                action_only=action_only,
             )
+            return (None, velocity) if action_only else velocity
 
         def gather_velocity(local):
             pair = P.all_gather(local.unsqueeze(0), group="cfg", dim=0)
@@ -325,6 +341,12 @@ class Cosmos3PolicyScheduler(Scheduler):
 
         with event_scope("cosmos3.policy_denoise_loop"):
             for step_index, timestep in enumerate(uni_v.timesteps):
+                # Both streams participate in attention. Only the next step
+                # or an explicit video consumer needs the updated video.
+                action_only = not keep_video and (
+                    fixed_video or step_index == last_step
+                )
+                update_video = not fixed_video and not action_only
                 tval = time_values[step_index].expand(batch)
                 embedding = (
                     None if time_embeddings is None else time_embeddings[step_index]
@@ -336,18 +358,18 @@ class Cosmos3PolicyScheduler(Scheduler):
 
                 # Fixed streams still condition the model but need no exchange or solver history.
                 if self.cfg_size > 1:
-                    if not fixed_video:
+                    if update_video:
                         v_vel = gather_velocity(v_vel)
                     if uni_a is not None:
                         a_vel = gather_velocity(a_vel)
                 elif do_cfg:
                     vu, au = predict("uncond", neg_ids, neg_mask, tval, embedding)
-                    if not fixed_video:
+                    if update_video:
                         v_vel = combine_cfg(v_vel, vu, request.guidance_scale)
                     if uni_a is not None:
                         a_vel = combine_cfg(a_vel, au, request.guidance_scale)
 
-                if not fixed_video:
+                if update_video:
                     video = uni_v.step(v_vel, timestep, video)
                     if clean_values is not None:
                         video[:, :, clean_index] = clean_values
@@ -355,7 +377,9 @@ class Cosmos3PolicyScheduler(Scheduler):
                     a_vel[:, :, raw:] = 0.0
                     action = uni_a.step(a_vel, timestep, action)
 
-        out: dict[str, object] = {"video": video, "action": action[:, :, :raw]}
+        out: dict[str, object] = {"action": action[:, :, :raw]}
+        if keep_video:
+            out["video"] = video
         if decode_video:
             if self.vae_runner is None:
                 raise RuntimeError(
@@ -382,6 +406,10 @@ class Cosmos3PolicyScheduler(Scheduler):
                 candidate_count=request.candidate_count,
                 vae_encoded_frames=encoded_frames,
             )
+            if not keep_video:
+                out["receipt"]["settings"]["action_only_steps"] = (
+                    len(uni_v.timesteps) if fixed_video else 1
+                )
         return out
 
     def sample_flow(

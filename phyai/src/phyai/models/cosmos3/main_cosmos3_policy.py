@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import ClassVar
 
 import torch
 
-from phyai.engine import Engine, Entry, EntryArgs
+from phyai.engine import Engine, EngineCore, Entry, EntryArgs
 from phyai.engine_config import ParallelConfig, get_engine_config
 from phyai.runtime.policy_pair import PolicyPair, PolicyPairGate
 from phyai.layers.quant.active import resolve_quant_plan, use_quant_plan
@@ -22,7 +23,11 @@ from phyai.models.cosmos3.modeling_cosmos3 import (
     Cosmos3Transformer,
     cosmos3_weight_remap,
 )
-from phyai.models.cosmos3.parallel_cosmos3 import validate_cosmos3_parallel
+from phyai.models.cosmos3.parallel_cosmos3 import (
+    group_rank_size,
+    replica_agreement,
+    validate_cosmos3_parallel,
+)
 from phyai.models.cosmos3.prefix_cosmos3 import (
     Cosmos3Prefix,
     Cosmos3PreparePrefix,
@@ -38,6 +43,7 @@ from phyai.models.cosmos3.requests_cosmos3_policy import (
 from phyai.models.cosmos3.weights_cosmos3 import (
     Cosmos3ShardManifest,
     Cosmos3WeightReceipt,
+    content_sha256,
     local_shard,
     update_key,
     validate_update,
@@ -75,6 +81,7 @@ class Cosmos3PolicyArgs(EntryArgs):
     enable_prefix_handoff: bool = False
     encode_first_frame_only: bool = False
     restore_shards: tuple[Cosmos3ShardManifest, ...] | None = None
+    skip_unused_video: bool = False
 
 
 @Engine.register
@@ -102,6 +109,7 @@ class Cosmos3PolicyEntry(Entry):
         self.vae: Cosmos3WanVAE | None = None
         self.scheduler: Cosmos3PolicyScheduler | None = None
         self.decode_video = False
+        self.skip_unused_video = False
         self.weight_version = 0
         self.pair_gate: PolicyPairGate | None = None
         self.weight_update: WeightLoadSession | None = None
@@ -110,6 +118,36 @@ class Cosmos3PolicyEntry(Entry):
 
     def setup(self, args: Cosmos3PolicyArgs) -> None:  # type: ignore[override]
         """Build the transformer (+ optional VAE) and warm the policy scheduler."""
+        with replica_agreement(
+            get_engine_config().device.target, "policy startup"
+        ) as metadata:
+            version, use_karras = self._load_policy(args)
+            assert self.transformer is not None and self.scheduler is not None
+            metadata.update(
+                transformer=asdict(self.transformer.config),
+                dtype=str(self.scheduler.dtype),
+                precompute_unipc=args.precompute_unipc,
+                encode_first_frame_only=args.encode_first_frame_only,
+                shards=None
+                if args.restore_shards is None
+                else [asdict(shard) for shard in args.restore_shards],
+                paired=args.require_committed_pair,
+                decode_video=args.decode_video,
+                encode_video=args.encode_video,
+                skip_unused_video=args.skip_unused_video,
+                flow_shift=args.flow_shift,
+                use_karras_sigmas=use_karras,
+            )
+        self.initial_weight_version = self.weight_version = version
+        logger.info_rank0(
+            "Cosmos3 policy plugin ready (decode_video=%s, flow_shift=%s, "
+            "use_karras_sigmas=%s).",
+            self.decode_video,
+            args.flow_shift,
+            use_karras,
+        )
+
+    def _load_policy(self, args: Cosmos3PolicyArgs) -> tuple[int, bool]:
         if args.checkpoint_dir is None:
             raise ValueError(
                 "Cosmos3PolicyArgs.checkpoint_dir is required (no random-weight debug "
@@ -125,6 +163,7 @@ class Cosmos3PolicyEntry(Entry):
         device = eng.device.target
         dtype = eng.device.params_dtype
         self.decode_video = bool(args.decode_video)
+        self.skip_unused_video = args.skip_unused_video
         self.pair_gate = PolicyPairGate() if args.require_committed_pair else None
 
         config = (
@@ -175,9 +214,6 @@ class Cosmos3PolicyEntry(Entry):
             use_cuda_graph=eng.runtime.use_cuda_graph,
         )
         self.scheduler.setup()
-        self.initial_weight_version = self.weight_version = (
-            shard.version if shard is not None else 0
-        )
         if args.enable_prefix_handoff:
             if (
                 self.pair_gate is not None
@@ -189,13 +225,7 @@ class Cosmos3PolicyEntry(Entry):
                     "Prefix handoff requires an unpaired single-rank policy"
                 )
             self._prefix_digest = model_digest(self.transformer, self.vae)
-        logger.info_rank0(
-            "Cosmos3 policy plugin ready (decode_video=%s, flow_shift=%s, "
-            "use_karras_sigmas=%s).",
-            self.decode_video,
-            args.flow_shift,
-            use_karras,
-        )
+        return (shard.version if shard is not None else 0), use_karras
 
     def _require_stable_weights(self) -> None:
         if self._weights_dirty:
@@ -233,7 +263,7 @@ class Cosmos3PolicyEntry(Entry):
             raise RuntimeError(
                 "Cosmos3PolicyEntry.step called before setup; the scheduler is None."
             )
-        if isinstance(request, Cosmos3PreparePrefix):
+        if isinstance(request, Cosmos3PreparePrefix) and self.pair_gate is None:
             scheduler, version, digest = self._prefix_ready()
             return prepare_prefix(scheduler, request, version, digest)
         out = self._sample(request, decode_video=self.decode_video)
@@ -243,21 +273,10 @@ class Cosmos3PolicyEntry(Entry):
             return {"action": out["action"], "receipt": out["receipt"]}
         return out["action"]
 
-    def _sample(
-        self,
-        request: Cosmos3ActionRequest | Cosmos3UsePrefix,
-        *,
-        decode_video: bool,
-        rollout: bool = False,
-    ) -> dict:
-        self._require_stable_weights()
-        if self.scheduler is None or self.transformer is None:
-            raise RuntimeError("Cosmos3 policy is not ready for inference")
-        job = request if isinstance(request, Cosmos3UsePrefix) else None
-        prepared = None
-        if job is not None:
-            scheduler, version, digest = self._prefix_ready()
-            request, prepared = restore_prefix(scheduler, job, version, digest)
+    def _validate_request(self, request: Cosmos3ActionRequest, rollout: bool) -> None:
+        if self.pair_gate is not None and not isinstance(request, Cosmos3ActionRequest):
+            raise TypeError("Expected a Cosmos3 action request")
+        assert self.transformer is not None
         if rollout and request.flow_noise_level is None:
             raise ValueError("Cosmos3 NFT rollout requires flow_noise_level")
         expected = request.expected_weight_version
@@ -299,11 +318,71 @@ class Cosmos3PolicyEntry(Entry):
                 )
             if request.text_ids.shape[0] != 1 or request.candidate_count != 1:
                 raise ValueError("A policy command must identify a single trajectory")
-            self.pair_gate.claim(command, self.weight_version)
+            if len(request.noise_plan.case_ids) != 1:
+                raise ValueError("A policy command must identify one noise case")
+            request.validate_initial_noise()
+            self.pair_gate.validate(command, self.weight_version)
         elif command is not None:
             raise ValueError("Enable require_committed_pair before using commands")
+
+    def _check_replica_command(
+        self, request: Cosmos3ActionRequest, rollout: bool, decode_video: bool
+    ) -> str:
+        """Agree on the command before any rank consumes it or enters the model."""
+        assert self.scheduler is not None
+        with replica_agreement(self.scheduler.device, "policy command") as metadata:
+            self._validate_request(request, rollout)
+            # Equal mask shapes can still select different token counts across ranks.
+            tensors = {}
+            for field in fields(request):
+                value = getattr(request, field.name)
+                if isinstance(value, torch.Tensor):
+                    tensors[field.name] = value
+                    continue
+                if field.name in ("command", "noise_plan"):
+                    value = asdict(value)
+                metadata[field.name] = value
+            tensor_digest = content_sha256(tensors)
+            metadata["input_tensors_sha256"] = tensor_digest
+            metadata["execution"] = (
+                rollout,
+                decode_video,
+                self.skip_unused_video,
+                self.scheduler.encode_first_frame_only,
+                self.scheduler.unipc_factory.precompute,
+                str(self.scheduler.dtype),
+            )
+        return tensor_digest
+
+    def _sample(
+        self,
+        request: Cosmos3ActionRequest | Cosmos3UsePrefix,
+        *,
+        decode_video: bool,
+        rollout: bool = False,
+    ) -> dict:
+        self._require_stable_weights()
+        if self.scheduler is None or self.transformer is None:
+            raise RuntimeError("Cosmos3 policy is not ready for inference")
+        job = request if isinstance(request, Cosmos3UsePrefix) else None
+        prepared = None
+        if job is not None and self.pair_gate is None:
+            scheduler, version, digest = self._prefix_ready()
+            request, prepared = restore_prefix(scheduler, job, version, digest)
+        tensor_digest = None
+        if self.pair_gate is not None and group_rank_size("world")[1] > 1:
+            tensor_digest = self._check_replica_command(request, rollout, decode_video)
+        else:
+            self._validate_request(request, rollout)
+        command = request.command
+        if self.pair_gate is not None:
+            assert command is not None
+            self.pair_gate.claim(command, self.weight_version)
         result = self.scheduler.step(
-            request, decode_video=decode_video, prepared=prepared
+            request,
+            decode_video=decode_video,
+            prepared=prepared,
+            return_video=decode_video or not self.skip_unused_video,
         )
         if job is not None:
             result["receipt"]["prefix"] = {
@@ -314,6 +393,8 @@ class Cosmos3PolicyEntry(Entry):
             }
         if command is not None:
             result["receipt"]["command"] = asdict(command)
+            if tensor_digest is not None:
+                result["receipt"]["input_tensors_sha256"] = tensor_digest
         if "receipt" in result or request.flow_noise_level is not None:
             result.setdefault("receipt", {}).update(
                 weight_version=self.weight_version,
@@ -358,29 +439,65 @@ class Cosmos3PolicyEntry(Entry):
     def finish_versioned_weight_update(
         self,
         version: int,
+        **validation,
+    ) -> Cosmos3WeightReceipt:
+        with self.prepare_versioned_weight_update(version, **validation) as receipt:
+            return receipt
+
+    @contextmanager
+    def prepare_versioned_weight_update(
+        self,
+        version: int,
         *,
         hash_content: bool = False,
         expected_shard: Cosmos3ShardManifest | None = None,
-    ) -> Cosmos3WeightReceipt:
+        expected_shards: tuple[Cosmos3ShardManifest, ...] | None = None,
+        batch_finite_checks: bool = False,
+        **unknown,
+    ) -> Iterator[Cosmos3WeightReceipt]:
         if self.weight_update is None or self.scheduler is None:
             raise RuntimeError("No Cosmos3 weight update is active")
         try:
-            if type(version) is not int or version <= self.weight_version:
-                raise ValueError(
-                    f"Cosmos3 version must advance beyond {self.weight_version}"
-                )
-            receipt = validate_update(
-                self.weight_update,
-                version,
-                hash_content=hash_content,
-                expected_shard=expected_shard,
+            # Keep the existing rank-local protocol for independently driven workers.
+            agreement = (
+                replica_agreement(self.scheduler.device, "weight update")
+                if expected_shards is not None
+                else nullcontext({})
             )
-            self.scheduler.runner.invalidate_cache()
-            if self._prefix_digest is not None:
-                self._prefix_digest = model_digest(self.transformer, self.vae)
+            with agreement as metadata:
+                if unknown:
+                    raise TypeError(
+                        f"Unknown weight validation options: {sorted(unknown)}"
+                    )
+                if type(version) is not int:
+                    raise TypeError("Versioned updates require an integer version")
+                if type(batch_finite_checks) is not bool:
+                    raise TypeError("batch_finite_checks must be a bool")
+                metadata["batch_finite_checks"] = batch_finite_checks
+                if expected_shards is not None:
+                    if expected_shard is not None:
+                        raise ValueError(
+                            "Pass either expected_shard or expected_shards"
+                        )
+                    expected_shard = local_shard(expected_shards)
+                    metadata["shards"] = [asdict(shard) for shard in expected_shards]
+                if version <= self.weight_version:
+                    raise ValueError(
+                        f"Cosmos3 version must advance beyond {self.weight_version}"
+                    )
+                receipt = validate_update(
+                    self.weight_update,
+                    version,
+                    hash_content=hash_content,
+                    expected_shard=expected_shard,
+                    batch_finite_checks=batch_finite_checks,
+                )
+                self.scheduler.runner.invalidate_cache()
+                if self._prefix_digest is not None:
+                    self._prefix_digest = model_digest(self.transformer, self.vae)
+                yield receipt
             self.weight_version = version
             self._weights_dirty = False
-            return receipt
         finally:
             self.weight_update = None
 
@@ -403,4 +520,50 @@ class Cosmos3PolicyEntry(Entry):
         return {"transformer": self.transformer}
 
 
-__all__ = ["Cosmos3PolicyArgs", "Cosmos3PolicyEntry"]
+def restore_cosmos3_weights(
+    engine: Engine | EngineCore,
+    buckets: Iterable[Mapping[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]]],
+    *,
+    expected_shards: tuple[Cosmos3ShardManifest, ...] | None = None,
+    version: int | None = None,
+    batch_finite_checks: bool = False,
+    **unknown: object,
+) -> Cosmos3WeightReceipt:
+    """Restore local buckets with one replica vote covering loading and validation.
+
+    Call concurrently on every healthy rank of an idle policy replica. Bucket
+    iterators must be local and independent of other ranks' progress. Recover
+    the replica on failure before publishing or serving another request.
+    """
+    entry = engine.entry
+    if not isinstance(entry, Cosmos3PolicyEntry) or entry.scheduler is None:
+        raise RuntimeError("Restore requires an active local Cosmos3 policy")
+    device = entry.scheduler.device
+    started = False
+    try:
+        # Reject mismatched options inside the collective error path.
+        if unknown:
+            raise TypeError(f"Unknown restore options: {sorted(unknown)}")
+        if expected_shards is None:
+            raise ValueError("Coordinated restore requires expected_shards")
+        engine.begin_weight_update()
+        started = True
+        for bucket in buckets:
+            engine.update_weights(bucket)
+    except BaseException:
+        try:
+            # Peers vote inside finish_weight_update. A failed load has no
+            # valid session to finish, so cast its rejection here.
+            with replica_agreement(device, "weight update"):
+                raise
+        finally:
+            if started:
+                engine.abort_weight_update()
+    return engine.finish_weight_update(
+        version=version,
+        expected_shards=expected_shards,
+        batch_finite_checks=batch_finite_checks,
+    )
+
+
+__all__ = ["Cosmos3PolicyArgs", "Cosmos3PolicyEntry", "restore_cosmos3_weights"]
