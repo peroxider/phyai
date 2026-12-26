@@ -147,6 +147,8 @@ Cosmos3 的生成路径把一句话变成一段视频。打开 sound stream，�
     | `seed` | `int` | 初始视频和声音噪声的种子 |
     | `sound_frames` | `int` 或 `None` | 只要不是 `None` 就开启 T2AV |
 
+    提示掩码只能包含 0 和 1，每行至少保留一个有效 token。同一分支内各行的有效长度须一致。生成和策略推理会在预填充前按原顺序提取有效 ID，掩码为 0 的位置不会进入 KV 缓存。分阶段 VLM 只接受右侧填充。若预填充失败，请先重新完成预填充再去噪。
+
     ```python
     import math
 
@@ -239,6 +241,8 @@ python benchmark/bench_cosmos3_goodput.py checkpoint results/stream cases/item-*
 
 纯视频基准从 `input.safetensors` 读取 `initial_video_noise`。请在 `ref.json` 中提供与这些样本对应的参考回执。
 
+`graph_replays` 记录当前秩为本次请求实际完成的去噪图回放次数，不含 VAE 图。即使启用了图执行，回放次数为 0 时 `graph_bucket` 也为空。分阶段去噪传入噪声计划后，可通过 `graph_bucket.scope` 区分整段采样图 `rollout` 和逐步执行的 `dit` 图。回执还记录设备信息、运行时版本、并行配置，以及时间嵌入投影层的权重精度 `settings.time_embedding_dtype`。
+
 ## 在单机上比较 CP1 和 CP2
 
 指定一个尚不存在的输出目录。每个用例包含一个请求，使用不同的用例 ID，固定视频尺寸、提示词长度和求解器设置。
@@ -248,9 +252,19 @@ python benchmark/bench_cosmos3_cp.py CHECKPOINT OUTPUT CASE_A CASE_B \
   --device cpu --environment-id cpu-lab --run-id cp-check --max-pixel-error 0
 ```
 
+长序列生成时可尝试 `Cosmos3Args(gen_mlp_chunk_size=2048)`。每次调用 GEN 前馈网络，每条样本最多处理 2048 个本地 token。默认一次处理完整本地序列。各秩必须使用相同的正整数上限。启用序列并行时，上限作用于 MLP 在 TP 组内聚合之前的本地输入。减小分块可以缩小中间投影张量，也会增加调用次数和 TP 通信次数。
+
+生成基准和 CP 基准都支持 `--gen-mlp-chunk-size 2048`。CP 基准对两种布局使用相同上限，并核对每个秩的报告。请用相同输入另跑一组不分块的基线，结合质量、峰值显存和延迟决定是否启用。
+
+每个请求的回执记录配置值 `gen_mlp_chunk_size`。单独执行即时模式回放时，`generation_memory` 记录实际观测到的最大本地输入长度（`max_local_mlp_tokens`）、所有 GEN 层和去噪步的门控与上投影合并调用次数（`gate_up_calls`），以及单次投影输出占用的最大底层存储（`gate_up_storage_bytes`）。配对报告中的 `gate_up_storage_reduction` 比较各秩最大投影存储的降幅。
+
+`cp_gather_output_bytes` 记录注意力 CP 组内单次 all-gather 的最大输出字节数。CP1 记录为零。该值不含厂商工作区和其他通信组的开销。缓冲区与其他张量的生命周期可能重叠，请分别查看各项测量和分配器峰值。
+
 脚本自行启动 torchrun，逐轮交替两种布局的启动顺序。默认共三轮，每轮每种布局预热 20 次、计时 30 次。两种布局都使用即时执行和批量 VAE 解码。CPU 使用 Gloo 验证正确性。CUDA 需要 MagiAttention，本机设备数至少为 TP 和 CFG 乘积的两倍。昇腾 CP 会聚合完整的 K/V 视图，并复用已配置的注意力层。
 
 `comparison.json` 按最慢进程统计每个请求的耗时，先逐轮计算 CP2 相对 CP1 的平均耗时变化率，再取中位数。耗时变化为正表示变慢，显存降幅为正表示节省。脚本分别测量整请求和单次 GEN 前向的已分配显存增量，取所有用例和进程中的最大值。GEN 前向在计时结束后单独重放。两项均包含临时缓冲区和输出，不能直接当作激活显存。CPU 的显存字段留空。基线会记录匹配的设备、`profile`、torch 版本与 `runtime_versions` 软件栈，每个进程的报告都必须一致。
+
+GEN 前向开始时，旋转位置编码表已缓存。重放时，`rotary_storage_bytes` 统计单份条件的正弦表和余弦表实际占用的存储字节数，共享存储只计一次，包含补齐部分。每个进程只保存本地视频位置，动作或音频后缀在各进程完整保留。报告用 `max_rank_rotary_storage_bytes` 记录所有用例和进程中的最大值，用 `rotary_storage_reduction` 记录逐轮配对降幅的中位数。CPU 也能测量此项。由于存储的生命周期可能重叠，请与分配器峰值分开解读。
 
 ## 测量离线视频吞吐
 
@@ -273,7 +287,21 @@ python benchmark/bench_cosmos3_offline.py checkpoint cases/item-* \
 
 故障测试可增加 `--rebuild-limit 2 --retries 1 --execution-timeout-s 120`。超时值应大于最长批次的预期执行时间，预热批次也受此限制。测量期间副本不可用时，脚本暂停提交，等已提交的请求结束后，对每个失效副本尝试一次重建，再继续处理任务。每个测量窗口共用重建次数上限，启动失败也计入次数。默认关闭重建。预热失败会停止测试。
 
-脚本在运行前和结束时核对检查点摘要。若启用重建，每次重建前后也会核对。请保持检查点不变。重建和重建前后的摘要检查均计入测量时间。`results.json` 的 `rebuilds` 记录副本编号、重建代次、错误及耗时。增加 `--max-pixel-error 0` 可逐像素比对解码结果，并将参考视频计入输入摘要。这些选项用于单次运行中的工作进程故障。若调度脚本本身退出，重新运行时需要新输出目录。
+脚本在运行前和结束时核对检查点摘要。若启用重建，每次重建前后也会核对。请保持检查点不变。重建和重建前后的摘要检查均计入测量时间。`results.json` 的 `rebuilds` 记录副本编号、重建代次、错误及耗时。增加 `--max-pixel-error 0` 可逐像素比对解码结果，并将参考视频计入输入摘要。性能对照中途退出时，请使用新输出目录重新测量。
+
+### 恢复中断的驱动进程故障演练
+
+在支持文件锁和原子重命名的本地 POSIX 文件系统上，选择 `static`、`pooled` 或 `batched` 进行单轮演练。首次运行时指定新输出目录。
+
+```bash
+python benchmark/bench_cosmos3_offline.py checkpoint cases/item-* \
+  --device npu --run-id drill-01 --output results/drill-01 \
+  --recovery-mode batched --retries 2 --max-pixel-error 0
+```
+
+等原驱动进程和工作进程退出后，在同一命令末尾加上 `--resume`。保持用例顺序、检查点、运行环境和参数不变。同一目录只允许一个驱动进程持锁。脚本先核对 `workload.json`，复查已保存文件的摘要、回执和质量，再提交仍有重试额度的未完成任务。已记录摘要且通过校验的 `.partial` 文件可直接完成发布，无需重新生成视频。
+
+一旦记录了提交尝试，即使进程中断也会消耗该次额度。若输出尚未记录，恢复时可能再次执行推理。查看 `recovery.json` 中的复用数量、失败清单和逐条尝试记录。演练跳过预热和调度性能对照，只覆盖主机持续运行时的进程退出，不覆盖断电。
 
 ## 测量副本扩展效率
 
@@ -303,6 +331,14 @@ torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
 各副本独立执行模型通信，控制通道只传计时信号、负载标识和失败摘要。副本 0 写出 `report.json`，各副本将样本和回执写入自己的子目录。使用新输出目录，保留所有分片。
 
 预热后，协调进程从统一放行开始计时，直到所有进程完成。耗时包含读取输入、解码、本地质检和输出写盘。R 个副本的扩展效率等于合格视频总吞吐除以单副本吞吐的 R 倍。查看 `paired_efficiencies`、`efficiency_ci95` 和 `quality_passed`。基线与扩展运行必须记录相同的设备、`profile`、torch 版本与 `runtime_versions` 软件栈。CPU 运行仅用于检查测量流程。
+
+### 对比固定全局工作量下的耗时和卡时
+
+先用单副本跑完**全部用例**。例如，在上面的基线命令中同时传入 `cases/shard-0/*` 和 `cases/shard-1/*`。再把同一批用例分给多个副本，每个扩展任务都加上 `--fixed-global`。使用新的输出目录，让副本 0 读取刚生成的基线报告。各分片可以大小不一，但不能为空。合并后每个基线用例必须恰好出现一次，编号和输入摘要都要吻合。
+
+扩展报告中的 `fixed_global_comparison` 逐轮列出两组耗时和总卡时。加速比等于基线耗时除以扩展耗时，卡时比等于扩展总卡时除以基线总卡时。卡时比大于 1 表示扩展后消耗了更多卡时。所有已分配的秩都按完整测量窗口计时，包括提前结束的秩。至少三轮配对后给出自助法置信区间。任一用例未通过质检时，不给出收益对比。
+
+固定全局工作量的报告跳过 64 卡和 128 卡的扩展效率判定。请另做固定每副本负载的测量来验收这两项。
 
 # 端到端示例
 

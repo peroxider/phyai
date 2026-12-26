@@ -261,6 +261,12 @@ The shape of `actions` is `(4, action_chunk, raw_action_dim)`. Keep the original
 
 UniPC is the default solver. Set `precompute_unipc=True` in `Cosmos3PolicyArgs` to reuse solver coefficients and time embeddings. To encode pixels without decoding video, set `encode_video=True, decode_video=False`. For training replay, call `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`. Its `forward_inputs` contain the joint endpoint and replay noise.
 
+## Measure four-candidate condition reuse
+
+Run `benchmark/cosmos3_policy/bench_candidates.py CHECKPOINT REQUEST_JSON TENSORS OUTPUT --device npu --run-id RUN_ID`. Supply one observation and one prompt with four distinct case IDs. For injected UniPC noise, include four rows in each initial noise tensor, ordered by case ID. The single-candidate run uses row zero. Both four-candidate runs use all four rows in the same order.
+
+The benchmark alternates the order of the repeated and shared runs. Each conditioning sample starts with a fresh prompt and can reuse the position grid. It includes observation preparation and the runner's prompt encoding and prefix expansion. Use `--encode-first-frame-only` to exercise the first-frame optimization on eligible pixel inputs. Check `vae_encoded_frames` in each receipt. Compare `condition_reduction` (median condition time) and `throughput_gain` (end-to-end candidates per second) against the repeated batch. Inspect `action_rmse` and `action_max_abs_error` before interpreting the speed measurements. This experiment measures one replica with a fixed observation.
+
 ## Replay a one-way condition handoff
 
 Set `enable_prefix_handoff=True` on both single-rank replicas. Use a local engine with two isolated replicas and scheduling enabled. Load identical transformer and VAE components on both. Use a new observation ID for every observation. This experimental path accepts a single policy observation, one prompt branch and a recorded noise plan. Policy commands are unsupported.
@@ -288,6 +294,22 @@ python benchmark/cosmos3_policy/bench_prefix.py --device npu --workers 8 \
 
 Each window starts fresh workers for each layout and rotates the order. M0 batches four full inputs, M1 shares one observation, M2 adds SP to M1 and M3 reserves fixed replicas for encoding. Cross-request prompt caching is off. RPC timings include queueing and transport. Cycle throughput also includes loading, warmup and shutdown. Prefix size excludes transport framing. Check per-case RMSE, paired throughput intervals and P99 changes. Supply `--budget-ms` to count late observations. This fixed-observation test has no scorer or training loop and cannot authorize a deployment.
 
+To replay an externally chosen schedule, add `--layout-encoders 0 2 1 0`. M4 splits the observation sequence into four nearly equal parts. It starts colocated, reserves two encoders, then one, and ends colocated. Every phase finishes all outstanding requests before roles change. All replicas keep their weights resident. The first phase gets the warmup.
+
+The script also runs each additional fixed split (for example, `M3-1`). `dynamic_comparison` compares M4 with the fastest measured fixed layout by median throughput for each metric. In `phases`, `drain_s` runs from the last request start to collection of all results. It is already included in `elapsed_s`. Use at least five independent rounds. Keep the last approved layout until the external quality, latency and full training cycle checks pass.
+
+To replay a sequence, add `--observation-ids ids.json --requests 3` for a file such as `["cam/1", "cam/2", "cam/3"]`. Give each observation a unique ID. Store one row per ID in all four prompt tensors and the pixel or latent tensor. All rows share the request settings. The script binds candidate noise to the run, window, source ID and case. Reordering rows with their IDs preserves the noise. Trace latency includes row preparation (`input_ms`).
+
+To model bursts, add `--arrivals events.json` alongside `--observation-ids`. Use one event per ID, sorted by nonnegative milliseconds from the start of measured replay. For example, the following events request the third and first rows together, then the second row after 50 ms.
+
+```json
+[{"case_id":"cam/3","at_ms":0},{"case_id":"cam/1","at_ms":0},{"case_id":"cam/2","at_ms":50}]
+```
+
+Samples and exported actions follow arrival order. `source_row` indexes the original tensors from zero. P99 and late counts start at the scheduled arrival, including `queue_ms` before input preparation. The portion spent waiting for the previous phase to finish is `phase_wait_ms`. The clock continues across M4 role changes. To specify unequal phases, use e.g. `--layout-encoders 0 2 --phase-stops 1 3` for one colocated observation followed by two split observations. The last exclusive stop must equal `--requests`. Compare layouts with the same trace and arrival schedule.
+
+Add `--actions-output actions.safetensors` to score results offline. Use each layout's `actions_key` to read model-space actions with axes `[observation, candidate, action_chunk, raw_action_dim]`. Match rows to `samples` and candidates to `case_ids`. Check the file against `actions_sha256` before scoring. The export runs after timing ends. A candidate has no execution or reward record until the environment supplies one.
+
 ## Compare normalized actions with the same noise
 
 For UniPC, supply both `initial_video_noise` and `initial_action_noise` with a `NoisePlan`. Use dense CPU FP32 tensors of shapes `[N, C, T, H, W]` in latent space and `[N, action_chunk, action_dim]` before padding is masked. The scheduler copies each tensor before applying conditioning. The receipt identifies `injected/f32`, reports a null seed and fingerprints each original row. Flow SDE has additional transition streams and rejects these two inputs.
@@ -312,6 +334,10 @@ The separate `denoise_assessment` covers the Q2.1 latency criteria. Each case mu
 Use `--eager --no-condition-cache --precompute-unipc` to isolate solver precomputation, or `--eager` alone to isolate condition caching. Measure repeated and changing prompts separately. Prompts of equal length on the same media grid can share rotary embeddings. Only identical prompt tokens and masks can reuse the text keys and values. In an application, `Cosmos3PolicyArgs(cache_conditions=False)` limits reuse to the current request.
 
 For a policy conditioned only on frame 0, use `--eager --no-condition-cache --encode-first-frame-only` to measure VAE encoding separately from the other optimizations. Supply a full pixel sequence with more than one latent frame. Wan encodes the first frame independently, so the measured run skips subsequent chunks. The benchmark rejects ineligible cases. In a service, set `Cosmos3PolicyArgs(encode_video=True, encode_first_frame_only=True)` to enable this path for eligible requests. Requests with additional clean frames retain full encoding. The default is off.
+
+For an action-only UniPC request, set `Cosmos3PolicyArgs(skip_unused_video=True)` to skip the final video update. If all video frames are fixed by the observation, this applies to every step. The streams still attend to each other. Eager execution skips video output projection and CP video gathering on these steps. Graph replay keeps the joint graph and copies only the action velocity. Both paths skip video CFG exchange and solver updates when the video result is unused.
+
+The option defaults to off. Video decoding, forward dynamics and Flow SDE keep their original outputs. Check `receipt["settings"]["action_only_steps"]` for the number of affected steps when active. Use `--skip-unused-video` in either policy benchmark (`bench_parity.py` or `bench_candidates.py`). For an isolated eager comparison in `bench_parity.py`, also pass `--eager --no-condition-cache` and leave the other optimizations off.
 
 ## Replay mixed arrivals
 
@@ -345,13 +371,39 @@ Run `benchmark/cosmos3_policy/bench_candidates.py` with `--receipt-ablation --ru
 
 For this comparison only, `record_receipt=False` keeps the per-case generator and skips fingerprints and receipt construction. The default action-only engine then returns an action tensor. This option disables microbatching for the request. Flow SDE and paired commands always require recording.
 
+`recording_overhead` evaluates only the cost of recording. Both runs must use the same dtype, graph bucket, mesh, runtime stack and weight version. The benchmark checks the last timed execution of each run against an untimed recorded request. A change in the receipt across rounds invalidates the comparison.
+
+Use a run ID and a policy request on Ascend. Run at least three paired rounds with 20 warmups and 1,000 timed requests per arm per round. The 95% paired bootstrap interval must stay at or below 2% for throughput regression and 3% for P99 increase. An interval entirely above its limit fails that metric. An interval crossing the limit or insufficient evidence leaves it pending. Both metrics must pass. Evaluate closed-loop success separately.
+
+`graph_replays` counts completed denoiser graph replays on the current rank for this request. Separate guidance branches can each replay once per step. A request that falls back entirely to eager execution has `graph_replays=0` and `graph_bucket=None`, even if an earlier request populated the graph cache.
+
 # Verify streamed transformer weights
 
 On each local core, call `begin_weight_update()`, then `update_weights(bucket)` for each Diffusers bucket. For a trusted reference load, call `receipt = engine.finish_weight_update(version=42, hash_content=True)`. Save `receipt.manifest` with the checkpoint for that rank. This reads the packed destination parameters back to the host in chunks. The default path skips this copy and returns `manifest=None`.
 
 When restoring on a fresh core, stream the same buckets and call `engine.finish_weight_update(version=42, expected_shard=manifest)`. Use a `Cosmos3ShardManifest` from `phyai.models.cosmos3.weights_cosmos3` for the same version, rank, world size and layout. A mismatch leaves the version unchanged. Rebuild a core with partially written weights before serving again. The coordinator must verify all ranks before publication. The digest covers updated transformer parameters only. Track the VAE and action statistics separately.
 
-If the saved checkpoint already contains the published transformer, pass `restore_shards` at startup to skip resending the buckets. Use the trusted manifests from that publication, ordered by rank within the replica. A single-rank example follows.
+For a coordinated streamed restore, pass the same rank-ordered tuple to every rank with `engine.finish_weight_update(version=42, expected_shards=manifests)`. Each rank verifies its local payload, refreshes its caches and compares the full manifest list with the other ranks before advancing the version. A failed check on any participating rank invalidates the update for all participants. Rebuild any core with partially written weights.
+
+Call `finish_weight_update` with `expected_shards` only after every rank has loaded its buckets and can enter the collective concurrently. If a rank failed while receiving a bucket, abort the other transactions and recover the replica. For independently scheduled validation, use the singular `expected_shard` and collect every receipt at the coordinator. Never mix modes in a single update. The coordinator retains publication authority.
+
+If each rank can read its buckets independently, call the following helper concurrently on every rank of an idle replica. It owns the entire update, including the first and last bucket. A local read or load error casts a rejection in the same collective that peers use to confirm their shards.
+
+```python
+from phyai.models.cosmos3.main_cosmos3_policy import restore_cosmos3_weights
+
+receipt = restore_cosmos3_weights(
+    engine, local_buckets, version=42, expected_shards=manifests
+)
+```
+
+Use an inline or external engine on each rank. A bucket iterator that broadcasts data or waits for peers can deadlock if one rank stops reading early. Keep the streamed protocol for those iterators. Recover the replica after a failure. If a rank disconnects, the supervisor must handle the timeout and rebuild.
+
+If a local bucket reader or validation hook raises `asyncio.CancelledError` before the vote, `restore_cosmos3_weights` sends a rejection while all ranks can still communicate. The cancelled rank then propagates the exception. No rank commits the new version. Once a rank has started writing weights, rebuild its core from the last committed checkpoint before resuming inference. An unchanged version number alone does not guarantee intact weights.
+
+Compare `--coordinated` with `--coordinated --single-vote` in `benchmark/cosmos3_policy/bench_weight_update.py`. Keep the source, bucket sizes and topology fixed. To measure batched finite checks separately, add `--batch-finite-checks` in one run. Both restore APIs accept `batch_finite_checks=True` to group small contiguous tensors of the same dtype and device, up to 128 tensors and 1 MiB per group. The default is off.
+
+If the saved checkpoint already contains the published transformer, pass `restore_shards` at startup to skip resending the buckets. Use the trusted manifests from that publication, ordered by rank within the replica. Multi-rank policy startup checks that all ranks agree on the entire list, including whether a restore was requested. A single-rank example follows.
 
 ```python
 args = Cosmos3PolicyArgs(checkpoint_dir=checkpoint, restore_shards=(manifest,))
@@ -376,6 +428,10 @@ result = engine.step(single)
 ```
 
 Submit one trajectory per command. Route each group to one replica and increase its sequence number for every command. Once execution starts, the sequence stays consumed even on timeout. Deduplication state lives in memory. After a restart or environment reset, the coordinator must drain old work and publish a higher `revision`.
+
+With pair checking enabled, every rank in a multi-rank replica must enter the same request in the same order. Before consuming a sequence, ranks exchange a fixed-size digest of the command, noise plan, request settings, tensor names, shapes, dtypes and contents, and execution options. A local rejection or a mismatch stops all participating ranks before model inference. After correcting a mismatch, retry a sequence that remains unused on every rank.
+
+For paired multi-rank requests, each rank hashes the input tensors in logical row-major order. Device tensors incur a host copy. The receipt records `input_tensors_sha256`. Keep inputs unchanged until the call returns. The coordinator must route each group consistently and confirm rank health. A missing or failed rank requires the deployment's collective timeout and recovery procedure.
 
 # Script examples
 

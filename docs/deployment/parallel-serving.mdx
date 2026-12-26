@@ -7,7 +7,7 @@ description: "Execution layers, replica routing, and deployment modes for single
 
 ## Check the Ascend backend
 
-For Cosmos3 rollouts with RLinf, use a matching PhyAI checkout in the worker environment. The `v0.2.0rc1` source pinned by the RLinf installer lacks `Cosmos3ActionRequest.expected_weight_version`, `Cosmos3RolloutResult`, `NoisePlan` and `Engine.accept_policy_pair`.
+For Cosmos3 rollouts, the RLinf Ascend installer uses an editable checkout from `PHYAI_PATH`. The generic installer's `v0.2.0rc1` pin lacks `Cosmos3ActionRequest.expected_weight_version`, `Cosmos3RolloutResult`, `NoisePlan` and `Engine.accept_policy_pair`.
 
 To use this checkout in a dedicated worker environment, activate it on each host and run these commands from the repository root. The editable install replaces the three listed packages. Keep the checkout accessible to every worker. Prepare the worker dependencies, including compatible Torch and torch_npu builds, separately.
 
@@ -18,6 +18,15 @@ python scripts/check_ascend_install.py
 ```
 
 Run the check with the same interpreter and search paths as the worker. It verifies import locations, editable metadata and rollout call signatures. It does not start RLinf.
+
+To compare with a trusted local wheel, set `BASELINE_WHEEL` to its path and use the same run ID as the deployment checks.
+
+```bash
+python scripts/check_ascend_install.py --run-id "${RUN_ID:?}" \
+  --rlinf-root ../RLinf --baseline-wheel "${BASELINE_WHEEL:?}" --output install.json
+```
+
+Both extra inputs are optional. `sources` records Git revisions, working tree status, Python source fingerprints and dependency file hashes. A missing root `uv.lock` appears as `null`. The comparison imports the wheel in a separate interpreter using the worker's installed dependencies. It records the wheel version, SHA-256 and incompatible calls in `baseline.gaps`. Baseline differences are informational. An incompatible worker or failed dependency import stops the check.
 
 Run from the repository root with `uv`, Python 3.12, a configured CANN environment and eight available NPUs. The script creates a dedicated virtual environment under `.cache` and installs `torch_npu` 2.11.0.post4; base 2.11.0 can fail staged cross-stream graph capture. On a host with several network interfaces, export `HCCL_SOCKET_IFNAME` with a routable interface before the multi-rank checks. Use `bash scripts/test_ascend.sh cpu` for a CPU-only contract check. The NPU branch launches multi-rank checks through `scripts/run_torch_distributed.py` so a slow local reverse-DNS lookup does not block startup.
 
@@ -161,6 +170,12 @@ Two kinds of failure are told apart by exception type. A request-local failure, 
 
 `Engine.mode` tells you which backend was chosen. `Engine.submit()` returns a standard `concurrent.futures.Future`. With default routing, cancellation works only for queued inline requests.
 
+### Dispatch full batches during the wait window
+
+For mixed offline shapes, try `SchedulingConfig(max_batch_size=4, batch_wait_s=0.002, prefer_full_batches=True)`. If the oldest request is still waiting for compatible rows, the replica can run a full batch of another shape at the same priority. Among full groups, the one with the oldest first row goes first. Rows keep their arrival order within each group.
+
+Once the oldest group's wait expires, it takes the next eligible slot even if it is still short. A running batch can delay that slot. Requests with deadlines still run individually. The option defaults to off. Compare both settings with the same arrival trace and wait window using `--prefer-full-batches` in `bench_cosmos3_offline.py` or `cosmos3_policy/bench_arrivals.py`.
+
 ### Protect requests with deadlines
 
 Enable scheduling on the parent before requests reach the replica workers. For example, reserve replica 0 for online work and leave replica 1 for offline jobs. Choose the budget from the actual control period.
@@ -181,17 +196,21 @@ with Engine(
     result = future.result()
 ```
 
-With scheduling enabled, a replica taking a request sets `future.dispatch` to a read-only record. It carries the replica ID (`replica_id`), number of requests in this dispatch (`batch_size`) and wait in seconds (`queue_s`), including time spent forming a batch. Requests rejected or cancelled before assignment keep `dispatch=None`. An assignment alone does not imply successful execution.
+With scheduling enabled, a replica taking a request sets `future.dispatch` to a read-only record. It carries the replica ID (`replica_id`), number of requests in this dispatch (`batch_size`), assignment time (`assigned_at`) and wait in seconds (`queue_s`), including time spent forming a batch. Requests rejected or cancelled before assignment keep `dispatch=None`. The built-in executors set `future.started_at` when a live request passes the final check before model execution or worker dispatch. Both timestamps use the parent's monotonic clock. A start time does not guarantee successful completion.
 
 The deadline is an absolute time on the parent's monotonic clock. In this example, up to 112 offline requests can wait. Only requests with a deadline can use the remaining 16 slots. Omit `deadline_replicas` to share all replicas. With the partition enabled, explicit `replica_id` must match the partition. A failed replica never sends traffic across that boundary.
 
-Each available worker takes the highest priority eligible request, then the earliest deadline. Requests with deadlines skip microbatching. A full queue returns a future with `EngineUnavailableError`. An expired request raises `TimeoutError`. Use `future.cancel()` to drop obsolete results. Already running collectives finish even after cancellation or expiry. The caller owns action submission and checks freshness again before execution.
+Use `engine.submit(request, deadline=due, min_execution_s=0.008)` to leave 8 ms for execution. Choose the reserve from service times measured for that model, shape and device. The default is zero. If the request reaches `due - 0.008` before starting, including during admission, queueing or a wait for the model or send lock, the future raises `phyai.InsufficientBudgetError`, a subclass of `TimeoutError`. After execution starts, the result remains due at `due`. A reserve cannot guarantee completion on time.
+
+Each available worker takes the highest priority eligible request, then the request that needs to start soonest. Ties go to the earliest completion deadline. Requests with deadlines skip microbatching. A full queue returns a future with `EngineUnavailableError`. An expired request raises `TimeoutError`. Use `future.cancel()` to drop obsolete results. Already running collectives finish even after cancellation or expiry. The caller owns action submission and checks freshness again before execution.
 
 The built-in executors recheck cancellation and expiry after waiting for the model lock or the worker send lock. A request cancelled before this check skips inference. A merged batch still runs if any row is live. Once dispatch to the first rank begins, all ranks finish the request together. A timeout alone cannot tell you whether the model ran.
 
-Use `benchmark/cosmos3_policy/bench_rtc.py` with the same inputs as `bench_candidates.py` to compare online traffic alone and under load. Set `--period-ms`, `--budget-ms`, `--offline-steps`, `--device` and `--run-id`. Add `--shared` for an unpartitioned run. The report includes rejected and expired requests in the miss rate and measures service latency from scheduled arrival. Robot execution time is outside this measurement.
+Use `benchmark/cosmos3_policy/bench_rtc.py` with the same inputs as `bench_candidates.py` to compare online traffic alone and under load. Set `--period-ms`, `--budget-ms`, `--offline-steps`, `--device` and `--run-id`. Add `--shared` for an unpartitioned run. Use `--min-execution-ms` to reserve execution time for online requests. The report counts `insufficient_budget` separately and includes it in the miss rate. The report includes rejected and expired requests in the miss rate and measures service latency from scheduled arrival. Robot execution time is outside this measurement.
 
 Each arrival gets a case ID that includes its traffic class, round and position. Both runs use the same online IDs. Check `replica_id` and `queue_ms` to distinguish queueing from client delay. The benchmark withholds the aggregate P99 comparison if a response is missing, invalid or routed to the wrong partition, or if paired online noise fingerprints differ.
+
+The RTC report breaks each response into client lag, admission, queueing, assignment to start, and start to response. The last phase includes worker transport and inference. Check `phases_ms` for P50, P95 and P99 across completed responses, including late ones. A missing timestamp leaves that phase's percentiles null. Use the raw samples to inspect the slowest requests because phase percentiles can come from different requests.
 
 For small, independent CPU tensors, try `--inline-cpu-bytes 65536`. To use the same setting in an engine, pass `process_config=WorkerSupervisorConfig(inline_cpu_bytes=65536)` to `DeploymentConfig.local`. Import the config from `phyai.server.worker_supervisor`. The default is zero. Each pipe message has its own byte budget. Eligible contiguous CPU tensors travel by value, so separate views may lose their shared storage. Use the default when aliasing or shared writes matter. Large tensors and accelerator tensors still use the usual transport.
 

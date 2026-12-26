@@ -7,7 +7,7 @@ description: "单卡与本机多卡推理的执行层、并行计划与请求路
 
 ## 检查昇腾后端
 
-通过 RLinf 执行 Cosmos3 采样时，先确认工作进程加载了配套的 PhyAI 源码。RLinf 安装脚本锁定的 `v0.2.0rc1` 对应源码缺少 `Cosmos3ActionRequest.expected_weight_version`、`Cosmos3RolloutResult`、`NoisePlan` 和 `Engine.accept_policy_pair`。
+RLinf 的昇腾 Cosmos3 安装脚本会以可编辑方式安装 `PHYAI_PATH` 指向的源码。通用安装路径锁定的 `v0.2.0rc1` 缺少 `Cosmos3ActionRequest.expected_weight_version`、`Cosmos3RolloutResult`、`NoisePlan` 和 `Engine.accept_policy_pair`。
 
 若要让工作进程使用当前源码，请在每台主机上激活专用虚拟环境，准备好兼容的 Torch、torch_npu 和其他运行依赖，再从仓库根目录执行以下命令。可编辑安装会替换列出的三个包，所有工作进程都需要持续访问该源码目录。
 
@@ -18,6 +18,15 @@ python scripts/check_ascend_install.py
 ```
 
 检查时请使用工作进程的解释器和模块搜索路径。脚本核验导入位置、可编辑安装元数据与采样接口签名，不启动 RLinf。
+
+如需对比可信的本地 wheel，请将 `BASELINE_WHEEL` 设为文件路径，并沿用部署检查的运行编号。
+
+```bash
+python scripts/check_ascend_install.py --run-id "${RUN_ID:?}" \
+  --rlinf-root ../RLinf --baseline-wheel "${BASELINE_WHEEL:?}" --output install.json
+```
+
+两个新增参数都可选。`sources` 记录 Git 提交、工作区状态、Python 源码摘要和依赖文件摘要。根目录缺少 `uv.lock` 时对应字段为 `null`。脚本在独立解释器中使用工作进程已安装的依赖导入 wheel，记录版本、SHA-256 和接口差异。基线差异会写入 `baseline.gaps`，不影响通过判定。工作进程接口不兼容或依赖导入失败时，检查会报错退出。
 
 在仓库根目录执行。先准备好 `uv`、Python 3.12、CANN 环境和八张可用的昇腾卡。脚本会在 `.cache` 下创建独立虚拟环境并安装 `torch_npu` 2.11.0.post4；基础版 2.11.0 可能无法通过分阶段跨流图捕获。主机有多个网络接口时，在多卡检查前用 `HCCL_SOCKET_IFNAME` 指定可路由的接口。仅做 CPU 接口检查时，运行 `bash scripts/test_ascend.sh cpu`。NPU 分支通过 `scripts/run_torch_distributed.py` 启动多卡检查，避免本地反向 DNS 查询拖慢启动。
 
@@ -161,6 +170,12 @@ engine = Engine(
 
 `Engine.mode` 告诉你最终选了哪个后端。`Engine.submit()` 返回标准的 `concurrent.futures.Future`。使用默认路由时，只有 inline 上还在排队的请求可以取消。
 
+### 在等待合批时派发已满的批次
+
+离线请求形状不一时，可以试用 `SchedulingConfig(max_batch_size=4, batch_wait_s=0.002, prefer_full_batches=True)`。队首请求还在等待同形状的请求时，副本可以先执行同优先级、其他形状的满批。若有多个满批，首条请求到达最早的批次先执行。每批内部仍按到达顺序排列。
+
+队首请求的等待时间一到，即使还没凑满，也会在副本下一次可以接单时派发。正在执行的批次可能会推迟这个时刻。有截止时间的请求仍单独执行。该选项默认关闭。可在 `bench_cosmos3_offline.py` 或 `cosmos3_policy/bench_arrivals.py` 中使用 `--prefer-full-batches`，保持到达轨迹和等待时间一致，对比开关前后的表现。
+
 ### 为有截止时间的请求预留资源
 
 在父进程开启调度。下面的配置让副本 0 专门处理在线请求，副本 1 处理离线任务。请按实际控制周期设置时间预算。
@@ -181,17 +196,21 @@ with Engine(
     result = future.result()
 ```
 
-启用调度后，副本取走请求时会写入只读的 `future.dispatch` 记录。其中 `replica_id` 是副本编号，`batch_size` 是本次派发包含的请求数，`queue_s` 是排队秒数，包含等待合批的时间。分配前被拒绝或取消的请求保留 `dispatch=None`。是否执行成功仍以请求结果为准。
+启用调度后，副本取走请求时会写入只读的 `future.dispatch` 记录。其中 `replica_id` 是副本编号，`batch_size` 是本次派发包含的请求数，`assigned_at` 是分配时间，`queue_s` 是排队秒数，包含等待合批的时间。分配前被拒绝或取消的请求保留 `dispatch=None`。请求通过模型执行或工作进程派发前的最后一次检查时，内置执行器会记录 `future.started_at`。两个时间戳均使用父进程的单调时钟。是否执行成功仍以请求结果为准。
 
 截止时间使用父进程单调时钟的绝对秒数。上例最多允许 112 个离线请求排队，预留的 16 个位置只接收带截止时间的请求。省略 `deadline_replicas` 时所有副本共享。启用隔离后，显式指定的 `replica_id` 必须符合分区规则。即使副本故障，调度器也不会跨区转发。
 
-空闲副本优先处理可执行请求中优先级最高的请求，同级时先处理最早到期的请求。带截止时间的请求跳过合批。队列已满时，读取结果会抛出 `EngineUnavailableError`，请求过期时会抛出 `TimeoutError`。调用 `future.cancel()` 可以丢弃不再需要的结果。取消和过期都不会中断正在进行的集合通信。调用方负责提交动作，并在执行前再次检查时效。
+带截止时间的请求可使用 `engine.submit(request, deadline=due, min_execution_s=0.008)` 为执行预留 8 毫秒。请根据对应模型、输入形状和设备的实测服务时间设置预算，默认值为零。若在入队、排队或等待模型锁、发送锁期间到达 `due - 0.008`，调度器会放弃尚未启动的请求，并通过 Future 返回 `phyai.InsufficientBudgetError`（`TimeoutError` 的子类）。一旦开始执行，结果截止时间仍为 `due`。预留时间无法保证按时完成。
+
+空闲副本优先处理可执行请求中优先级最高的请求，同级时先处理最晚启动时间最早的请求，启动时间相同则先处理截止时间更早的请求。带截止时间的请求跳过合批。队列已满时，读取结果会抛出 `EngineUnavailableError`，请求过期时会抛出 `TimeoutError`。调用 `future.cancel()` 可以丢弃不再需要的结果。取消和过期都不会中断正在进行的集合通信。调用方负责提交动作，并在执行前再次检查时效。
 
 内置执行器取得模型锁或进程发送锁后，会再次检查取消状态和截止时间。检查前已取消或过期的单条请求不会进入推理。已合并的批次只要还有有效请求就继续执行。一旦开始向第一个进程发送，各进程就会共同完成请求。仅凭超时无法判断模型是否已经执行。
 
-使用 `benchmark/cosmos3_policy/bench_rtc.py` 对比纯在线和混部的服务时延。输入文件沿用 `bench_candidates.py` 的格式，指定 `--period-ms`、`--budget-ms`、`--offline-steps`、`--device` 和 `--run-id`。加上 `--shared` 可测共享副本。报告从计划到达时间起算，拒绝和超时丢弃均计入未按时完成的请求。机器人实际动作执行时间需另测。
+使用 `benchmark/cosmos3_policy/bench_rtc.py` 对比纯在线和混部的服务时延。输入文件沿用 `bench_candidates.py` 的格式，指定 `--period-ms`、`--budget-ms`、`--offline-steps`、`--device` 和 `--run-id`。加上 `--shared` 可测共享副本。可用 `--min-execution-ms` 设置在线请求的执行预算。报告将预算不足单列为 `insufficient_budget`，并计入超时率。报告从计划到达时间起算，拒绝和超时丢弃均计入未按时完成的请求。机器人实际动作执行时间需另测。
 
 每次请求的用例 ID 都包含流量类别、轮次和到达序号。两组测试使用相同的在线用例 ID。查看 `replica_id` 和 `queue_ms` 可以区分副本排队与客户端延迟。若响应缺失、无效、路由到错误的副本分区，或两组在线用例的噪声摘要不一致，报告将不提供汇总 P99 对比。
+
+RTC 报告将响应时间拆分为客户端延迟、入队、排队、分配后等待启动、启动后等待响应五段。最后一段包含工作进程通信和推理。`phases_ms` 按已完成的响应统计各段 P50、P95 和 P99，包含迟到响应。若有响应缺少某段时间戳，该段分位数留空。各段分位数可能来自不同请求，请用原始样本分析最慢请求。
 
 小型 CPU 张量彼此独立时，可加上 `--inline-cpu-bytes 65536` 做对照。引擎侧从 `phyai.server.worker_supervisor` 导入 `WorkerSupervisorConfig`，给 `DeploymentConfig.local` 传入 `process_config=WorkerSupervisorConfig(inline_cpu_bytes=65536)`。该参数默认为 0。每条进程消息单独计算字节预算。符合条件的连续 CPU 张量随消息复制，不同视图可能失去共享存储关系。依赖共享写入或视图别名的场景请保留默认配置。大张量和加速卡上的张量仍走原有传输路径。
 

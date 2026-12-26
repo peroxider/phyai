@@ -147,6 +147,8 @@ The path follows PhyAI's usual <Tooltip headline="Engine + plugin" tip="Engine r
     | `seed` | `int` | Seed for the initial video and sound noise |
     | `sound_frames` | `int` or `None` | Anything other than `None` turns on T2AV |
 
+    Use binary prompt masks with at least one active token per row. Each branch requires equal active lengths across the batch. The generation and policy runners pack active IDs in order before text prefill, so masked tokens never enter the KV cache. The staged VLM runner accepts right padding only. If a staged prefill fails, run it again successfully before denoising.
+
     ```python
     import math
 
@@ -239,6 +241,8 @@ The receipt records `injected/f32`, a null seed and a SHA-256 digest for each ro
 
 For the video-only benchmark, store `initial_video_noise` in `input.safetensors`. The reference receipt in `ref.json` must describe those samples.
 
+Check `graph_replays` for the number of denoiser graph replays completed on this rank for the current request. A zero count leaves `graph_bucket` empty even when graph execution was enabled. The count excludes VAE graphs. For staged denoising with a noise plan, `graph_bucket.scope` distinguishes a complete `rollout` from individual `dit` steps. The staged receipt also reports the device profile, software versions, parallel configuration and the time embedding projection's weight dtype in `settings.time_embedding_dtype`.
+
 ## Compare CP1 and CP2 on one host
 
 Choose a new output directory and one request per case. Give each case a unique ID and keep video shape, prompt length and solver settings fixed.
@@ -248,9 +252,19 @@ python benchmark/bench_cosmos3_cp.py CHECKPOINT OUTPUT CASE_A CASE_B \
   --device cpu --environment-id cpu-lab --run-id cp-check --max-pixel-error 0
 ```
 
+For long sequences, try `Cosmos3Args(gen_mlp_chunk_size=2048)` to process at most 2048 local token positions per batch row in each GEN feed-forward call. The default processes the entire local sequence. All ranks must use the same positive limit. With sequence parallelism, the limit applies before the MLP gathers tokens across TP ranks. Smaller chunks reduce intermediate projections but increase the number of calls and TP collectives.
+
+Both generation and CP benchmarks accept `--gen-mlp-chunk-size 2048`. The CP benchmark applies it to both layouts and checks every rank's reported setting. Compare with a separate unchunked run on the same inputs. Check quality, peak memory and latency together before enabling chunking.
+
+Each request receipt records the configured `gen_mlp_chunk_size`. During a separate eager replay, `generation_memory` reports the largest observed local input length (`max_local_mlp_tokens`), the number of gate/up projections across GEN layers and steps (`gate_up_calls`), and the largest storage backing a single projection (`gate_up_storage_bytes`). The paired report compares the largest projection on any rank via `gate_up_storage_reduction`.
+
+`cp_gather_output_bytes` measures the largest single all-gather output in the attention CP group. CP1 reports zero. This excludes vendor workspaces and traffic on other groups. These buffers can overlap in time with other allocations, so keep them separate from the allocator peak.
+
 The script starts torchrun jobs in alternating order. Each of three rounds runs both layouts with 20 warmup requests and 30 timed requests each. Both use eager execution and batched VAE decode. CPU uses Gloo for correctness checks. CUDA needs MagiAttention and enough local devices for twice the product of TP and CFG. Ascend CP gathers the full K/V view and reuses the configured attention layer.
 
-In `comparison.json`, each request uses the slowest rank's latency. The summary reports the median relative change in round means from CP1 to CP2. Positive latency changes indicate slower requests. Positive memory reductions indicate savings. The two memory metrics use the largest increase in allocated bytes across cases and ranks, measured over a whole request and inside individual GEN forwards during a separate replay. Both include temporary buffers and outputs, so neither isolates activation memory. CPU memory fields are null. The baseline records the matched device, `profile`, torch version and `runtime_versions` stack, and every rank report must repeat them.
+In `comparison.json`, each request uses the slowest rank's latency. The summary reports the median relative change in round means from CP1 to CP2. Positive latency changes indicate slower requests. Positive memory reductions indicate savings. The two memory metrics use the largest increase in allocated bytes across cases and ranks, measured over a whole request and inside individual GEN forwards during a separate replay. Both include temporary buffers and outputs, so neither isolates activation memory. The two allocator fields are null on CPU. The baseline records the matched device, `profile`, torch version and `runtime_versions` stack, and every rank report must repeat them.
+
+The GEN rotary tables are cached before each forward. During replay, `rotary_storage_bytes` counts the distinct backing allocations for the cosine and sine tables of one condition, including any padding. Each rank stores its local video positions and a complete action or sound suffix when present. The comparison reports the largest value across ranks and cases as `max_rank_rotary_storage_bytes` and the paired median reduction as `rotary_storage_reduction`. This measurement works on CPU too. Keep it separate from allocator peaks because the lifetimes can overlap.
 
 ## Measure offline video throughput
 
@@ -275,7 +289,21 @@ Check each run's `results.json` for batch sizes, failures and latency. The defau
 
 For a fault test, add `--rebuild-limit 2 --retries 1 --execution-timeout-s 120`. Set the timeout above the expected execution time of the longest batch. It applies to each dispatched batch, including warmup. An unavailable replica during measurement stops new submissions until outstanding requests finish. The driver then tries to rebuild each failed group once before continuing. The limit counts rebuild attempts across the whole window, including failed starts. Rebuilds are disabled by default. A warmup failure stops the run.
 
-The driver checks the checkpoint digest before and after the run and on both sides of each rebuild. Keep the checkpoint immutable. The measured window includes recovery and its digest checks. Inspect `rebuilds` in `results.json` for replica IDs, replacement generations, errors and elapsed time. Add `--max-pixel-error 0` to compare decoded frames exactly and include the reference video in each input digest. These options cover worker failures within a run. A driver restart requires a new output directory.
+The driver checks the checkpoint digest before and after the run and on both sides of each rebuild. Keep the checkpoint immutable. The measured window includes recovery and its digest checks. Inspect `rebuilds` in `results.json` for replica IDs, replacement generations, errors and elapsed time. Add `--max-pixel-error 0` to compare decoded frames exactly and include the reference video in each input digest. Restart an interrupted performance comparison in a new output directory.
+
+### Resume a driver fault drill
+
+For a single pass with driver restarts, use a local POSIX filesystem that supports file locks and atomic renames. Choose `static`, `pooled` or `batched`. Start with a new output directory.
+
+```bash
+python benchmark/bench_cosmos3_offline.py checkpoint cases/item-* \
+  --device npu --run-id drill-01 --output results/drill-01 \
+  --recovery-mode batched --retries 2 --max-pixel-error 0
+```
+
+After the old driver and workers exit, repeat the command with `--resume`. Keep the same case order, checkpoint, runtime and options. Only one driver can hold the directory lock. The driver checks `workload.json`, verifies saved file digests, receipts and quality, then submits unfinished cases with attempts left. It can finish publishing a verified `.partial` file without regenerating the video.
+
+An interruption after the attempt is recorded consumes that attempt. Inference may run again if the output was never recorded. Check `recovery.json` for reused outputs, failures and per-case attempts. This drill skips warmup and scheduling comparisons. It tests process exits on a running host. It does not test power loss.
 
 ## Measure replica scaling
 
@@ -305,6 +333,14 @@ torchrun --standalone --nproc-per-node=2 benchmark/bench_cosmos3_scale.py \
 Each model process group runs independently. Only timing signals, workload identities and failure summaries cross the control channel. Replica 0 writes `report.json`. Each replica writes samples and receipts under its own output directory. Use fresh directories and retain all shards.
 
 The timer starts when the coordinator releases the ranks after warmup and stops when all ranks finish. It includes input reads, decoding, local quality checks and output writes. The efficiency for R replicas is the aggregate rate of qualified clips divided by R times the single-replica rate. Check `paired_efficiencies`, `efficiency_ci95` and `quality_passed`. Baseline and scaled runs must record the same device, `profile`, torch version and `runtime_versions` stack. CPU runs only test the measurement path.
+
+### Compare time and worker hours for a fixed workload
+
+Run one replica on the **entire** case set first. For example, pass both `cases/shard-0/*` and `cases/shard-1/*` to the baseline command above. Split those same cases across the replica jobs and add `--fixed-global` to every scaled command. Use fresh output directories and point replica 0 to the new baseline report. Shards can differ in size. Each must be nonempty, and their union must match the baseline case IDs and input digests exactly.
+
+Read `fixed_global_comparison` in the scaled report. Each pair gives wall time and worker hours for both runs. Speedup divides baseline time by scaled time. The worker-hour ratio divides scaled worker hours by baseline worker hours. A ratio above 1 means the scaled job consumed more worker hours. All allocated ranks count for the entire timed window, including ranks that finished early. Three or more paired rounds provide bootstrap intervals. Any failed case suppresses the comparison.
+
+Keep the fixed-per-replica run for the 64- and 128-device efficiency checks. The fixed-global report skips those checks.
 
 # End-to-end examples
 

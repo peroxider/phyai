@@ -261,6 +261,12 @@ receipt = result["receipt"]
 
 默认使用 UniPC。构建引擎时可在 `Cosmos3PolicyArgs` 中设置 `precompute_unipc=True`，复用求解器系数和时间嵌入。仅需编码像素时可设置 `encode_video=True, decode_video=False`。训练回放使用 `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`，从返回值的 `forward_inputs` 读取联合终态和回放噪声。
 
+## 测量四候选条件复用
+
+运行 `benchmark/cosmos3_policy/bench_candidates.py CHECKPOINT REQUEST_JSON TENSORS OUTPUT --device npu --run-id RUN_ID`。输入一份观测、一条提示和四个不同的用例 ID。若注入 UniPC 噪声，请按用例 ID 的顺序在两个初始噪声张量中各放四行。单候选使用首行，两组四候选按相同顺序使用全部四行。
+
+脚本逐轮交换重复组与共享组的执行顺序。每次条件计时都重新编码提示词，允许复用位置表，计入观测准备、运行器的提示编码和前缀扩展开销。对符合条件的像素输入，可加 `--encode-first-frame-only` 并在回执中核对 `vae_encoded_frames`。以重复组为基线，查看条件耗时中位数降幅 `condition_reduction` 和端到端每秒候选数增幅 `throughput_gain`。解读性能数据前先检查动作均方根误差 `action_rmse` 和最大绝对误差 `action_max_abs_error`。该实验只覆盖固定观测下的单副本。
+
 ## 回放单向条件交接
 
 在两个单卡副本上都设置 `enable_prefix_handoff=True`，使用开启调度的本地引擎，将两个副本放在独立进程中。两端加载相同的 Transformer 和 VAE 组件。每份观测使用独立 ID。实验接口只接收单条策略观测、单分支提示和记录回执的噪声计划，不接收策略命令。
@@ -288,6 +294,22 @@ python benchmark/cosmos3_policy/bench_prefix.py --device npu --workers 8 \
 
 每轮为各布局重启进程并轮换顺序。M0 将四份完整输入组成一批，M1 共享观测，M2 在 M1 上启用 SP，M3 固定分配编码副本。各组均关闭跨请求提示缓存。每次调用的耗时包含排队和传输，全周期吞吐还计入加载、预热和关闭耗时。前缀字节数不含传输协议开销。查看各窗口的最大单候选动作均方根误差、配对吞吐置信区间和 P99 变化。传入 `--budget-ms` 可统计超时观测数。固定观测回放未接入评分器和训练循环，无法据此决定上线。
 
+如需回放外部指定的布局，在命令末尾加上 `--layout-encoders 0 2 1 0`。M4 按观测数尽量均分为四段，先共置，再依次分配两个、一个编码副本，最后恢复共置。各段收齐结果后才切换角色，权重始终驻留。预热使用首段布局。
+
+脚本会补测计划中其他固定配比（如 `M3-1`）。`dynamic_comparison` 按各项吞吐的中位数选出实测最快的固定布局，与 M4 配对比较。`phases` 中的 `drain_s` 从该段最后一个请求开始执行计至收齐全部结果，已计入 `elapsed_s`。至少独立回放五轮。在外部质量、时限和训练全周期验收通过前，保留已批准的布局。
+
+回放观测序列时，可加上 `--observation-ids ids.json --requests 3`，文件内容例如 `["cam/1", "cam/2", "cam/3"]`。每条观测使用唯一 ID。四个提示张量以及像素或潜变量张量都按 ID 顺序逐行存放，各行共用请求配置。候选噪声由运行 ID、窗口、观测 ID 和用例决定，观测和 ID 一起调换顺序时噪声保持不变。序列回放延迟包含准备输入行的时间（`input_ms`）。
+
+要模拟突发请求，请在 `--observation-ids` 基础上加上 `--arrivals events.json`。每个 ID 对应一个事件，时间为正式回放开始后的毫秒数，按非负时间升序排列。下例让第三行和第一行同时到达，第二行在 50 毫秒后到达。
+
+```json
+[{"case_id":"cam/3","at_ms":0},{"case_id":"cam/1","at_ms":0},{"case_id":"cam/2","at_ms":50}]
+```
+
+样本与导出的动作按到达顺序排列。`source_row` 为从零开始的原始张量行号。P99 和超时次数从计划到达时刻起算，包含准备输入前的等待时间 `queue_ms`。其中等待上一阶段结束的时间记为 `phase_wait_ms`。M4 切换角色时不重置时钟。若各段长度不同，可用 `--layout-encoders 0 2 --phase-stops 1 3` 让首条观测共置，后两条拆池。最后一段的结束位置必须等于 `--requests`。各布局应沿用同一批观测和到达时间表。
+
+如需离线评分，加上 `--actions-output actions.safetensors`。先用 `actions_sha256` 校验文件，再按各布局的 `actions_key` 读取模型空间动作。张量维度为 `[观测, 候选, action_chunk, raw_action_dim]`，观测行对应 `samples`，候选顺序对应 `case_ids`。导出在计时结束后执行。候选是否执行及其奖励以环境记录为准。
+
 ## 用同一份噪声对比归一化动作
 
 使用 UniPC 时，可在设置 `NoisePlan` 后同时传入 `initial_video_noise` 和 `initial_action_noise`。两者均为 CPU 上的稠密 FP32 张量。视频噪声采用潜空间形状 `[N, C, T, H, W]`，动作噪声采用尚未屏蔽填充维度的完整形状 `[N, action_chunk, action_dim]`。调度器先复制输入再写入条件。回执标记为 `injected/f32`，种子为空，并记录各原始行的摘要。Flow SDE 还有逐步转移噪声，不接受这两个输入。
@@ -312,6 +334,10 @@ python benchmark/cosmos3_policy/bench_parity.py checkpoint cases report.json \
 通过 `--eager --no-condition-cache --precompute-unipc` 单测求解器预计算，或仅用 `--eager` 单测条件缓存。重复提示词和变化提示词应分别测量。长度相同且媒体网格一致的提示词可以共享旋转位置编码，只有词元和掩码完全相同时才复用文本注意力的键和值。在应用中，`Cosmos3PolicyArgs(cache_conditions=False)` 可将复用限制在单个请求内。
 
 仅用第 0 帧作为条件时，可通过 `--eager --no-condition-cache --encode-first-frame-only` 单测 VAE 首帧编码优化。输入应为完整像素序列，且对应多个潜帧。Wan 独立编码首帧，测量组可以跳过后续分块。基准脚本会拒绝不符合条件的用例。服务中可设置 `Cosmos3PolicyArgs(encode_video=True, encode_first_frame_only=True)` 启用此路径。需要其他条件帧的请求仍执行完整编码。此选项默认关闭。
+
+只需动作的 UniPC 请求可设置 `Cosmos3PolicyArgs(skip_unused_video=True)`，跳过最后一步的视频更新。若观测固定了全部视频帧，每一步都可省去视频输出计算。视频与动作仍执行联合注意力。即时执行时会跳过这些步骤的视频输出投影和 CP 视频聚合。图回放沿用联合图，只复制动作速度。两条路径都会跳过不再需要的视频 CFG 通信和求解器更新。
+
+此选项默认关闭。视频解码、前向动力学和 Flow SDE 保留原有输出。生效时可在 `receipt["settings"]["action_only_steps"]` 中查看涉及的步数。两个策略基准 `bench_parity.py` 和 `bench_candidates.py` 均可传入 `--skip-unused-video`。在 `bench_parity.py` 单测此项即时执行优化时，同时使用 `--eager --no-condition-cache`，并关闭其他优化。
 
 ## 回放混合到达请求
 
@@ -345,13 +371,39 @@ python benchmark/cosmos3_policy/bench_arrivals.py checkpoint cases trace.json re
 
 仅在做此对照时设置 `record_receipt=False`。它保留按用例生成噪声的方式，跳过指纹计算和回执构造。默认仅输出动作的引擎此时返回动作张量。关闭记录的请求跳过合批。Flow SDE 和版本对命令始终要求记录回执。
 
+`recording_overhead` 只判定记录成本。两组必须使用相同的精度、图桶、并行配置、运行时软件栈和权重版本。脚本将每组最后一次计时执行的配置与计时外取得的回执核对。跨轮回执变化会使对照失效。
+
+在昇腾上指定运行 ID，使用策略请求，至少运行三轮配对实验。每轮每组预热至少 20 次、计时至少 1,000 次。吞吐回退和 P99 增幅的配对自助法 95% 区间上限须分别不超过 2% 和 3%。区间整体高于门槛时该项失败，跨过门槛或证据不足时该项待验证。两项都通过才算记录成本达标。闭环成功率另行验收。
+
+`graph_replays` 只统计当前秩为本次请求实际完成的去噪图回放。引导采样的不同分支可以在同一步各回放一次。即使前一次请求已缓存图，本次全程回退到普通执行时，回执仍会记录 `graph_replays=0` 和 `graph_bucket=None`。
+
 # 校验分桶写入的权重
 
 在每个本地核心上先调用 `begin_weight_update()`，再逐桶调用 `update_weights(bucket)` 写入 Diffusers 权重。首次加载可信参考权重时，调用 `receipt = engine.finish_weight_update(version=42, hash_content=True)`，将各秩的 `receipt.manifest` 随检查点保存。计算摘要需要把本地合并、切分后的目标参数分块读回主机。默认跳过这次拷贝，返回 `manifest=None`。
 
 在新核心上恢复时，写入各桶后调用 `engine.finish_weight_update(version=42, expected_shard=manifest)`。清单类型为 `phyai.models.cosmos3.weights_cosmos3.Cosmos3ShardManifest`，版本、秩号、总进程数、布局和内容都要匹配。校验失败时版本保持不变，已写入部分权重的核心需要重建才能恢复推理。协调端收齐并核验各秩回执后才能发布。摘要只覆盖本次更新的 Transformer 参数，VAE 和动作统计文件需单独记录。
 
-如果检查点已包含发布时的 Transformer 权重，启动时传入 `restore_shards` 即可省去重传权重桶。使用同一次发布保存的可信清单，按副本内的秩号从小到大排列。单进程示例如下。
+协同流式恢复时，各秩通过 `engine.finish_weight_update(version=42, expected_shards=manifests)` 传入同一份按秩号排序的清单元组。各秩先校验本地权重并刷新缓存，再核对完整清单，一致后才推进版本。任一参与秩校验失败，所有参与秩都会停止本次更新。已经写入部分权重的核心需要重建。
+
+仅当所有秩都已完成分桶加载并能同时进入集合通信时，才向 `finish_weight_update` 传入 `expected_shards`。若有秩在接收权重桶时失败，应中止其他事务并恢复副本。独立调度各秩校验时，请用单数参数 `expected_shard`，由协调端收齐全部回执。同一次更新不能混用多种模式。发布仍由协调端负责。
+
+如果各秩能独立读取本地权重桶，请在副本空闲时让所有秩同时调用下方函数。它负责从开始加载到提交版本的整个过程。某个秩读取或加载失败时，会在其他秩确认分片的同一次集合通信中拒绝本次更新。
+
+```python
+from phyai.models.cosmos3.main_cosmos3_policy import restore_cosmos3_weights
+
+receipt = restore_cosmos3_weights(
+    engine, local_buckets, version=42, expected_shards=manifests
+)
+```
+
+每个秩使用 inline 或 external 引擎。如果迭代器要广播权重或等待其他秩，请沿用原有的流式接口，否则某个秩提前停止读取可能导致死锁。更新失败后请恢复副本。若有秩断连，仍需由监督进程处理超时并重建副本。
+
+如果本地读桶或校验逻辑在投票前抛出 `asyncio.CancelledError`，且各秩仍可通信，`restore_cosmos3_weights` 会先投反对票，再在取消端抛出原异常。所有秩均不会提交新版本。已经开始写入权重的秩需要从上次提交的检查点重建核心，再恢复推理。仅凭版本号未变无法判断权重是否完整。
+
+用 `benchmark/cosmos3_policy/bench_weight_update.py` 对比 `--coordinated` 和 `--coordinated --single-vote`，保持权重来源、桶大小和拓扑一致。单独测量批量有限值检查时，仅在其中一组加上 `--batch-finite-checks`。两种恢复接口均可传入 `batch_finite_checks=True`，按设备和精度合并检查连续存储的小张量，每组最多 128 个张量、总计不超过 1 MiB。该选项默认关闭。
+
+如果检查点已包含发布时的 Transformer 权重，启动时传入 `restore_shards` 即可省去重传权重桶。使用同一次发布保存的可信清单，按副本内的秩号从小到大排列。多秩策略启动时，各秩会核对是否执行恢复以及完整清单的一致性。单进程示例如下。
 
 ```python
 args = Cosmos3PolicyArgs(checkpoint_dir=checkpoint, restore_shards=(manifest,))
@@ -376,6 +428,10 @@ result = engine.step(single)
 ```
 
 每个命令对应一条轨迹。组内按递增序号提交，保持同组请求路由到同一副本。超时也会占用已开始执行的序号。去重状态仅在进程内有效。重启或环境重置后，协调端需先排空旧请求并发布更大的 `revision`。
+
+启用版本对校验后，多秩副本中的各秩必须按相同顺序接收同一请求。消耗序号前，各秩交换固定长度的摘要，核对命令、噪声计划、请求参数、张量名称、形状、精度和内容及执行选项。若某秩拒绝命令或摘要不一致，所有参与校验的秩都会在模型推理前退出。修正差异后，可重试所有秩均未消耗的序号。
+
+多秩版本对请求会按逻辑行优先顺序计算输入张量摘要。设备上的张量需要先复制到主机。回执中的 `input_tensors_sha256` 记录该摘要。调用返回前请保持输入不变。协调端仍需保证同组路由一致，并确认所有秩健康就绪。若有秩缺席或故障，须按部署环境的集合通信超时和恢复流程处理。
 
 # 脚本示例
 
