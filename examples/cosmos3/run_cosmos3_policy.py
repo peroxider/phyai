@@ -5,7 +5,7 @@ preprocesses an observation (single ``--image`` or a multi-frame ``--video``) +
 task prompt, runs the diffusion policy, and writes the predicted action (JSON) plus
 an optional rollout video (mp4).
 
-Requires CUDA and a Cosmos3-Nano checkpoint.
+Requires CUDA or Ascend NPU and a Cosmos3-Nano checkpoint.
 
 Example (policy mode, the default)::
 
@@ -42,11 +42,15 @@ Conventions:
 Outputs (prefix set by ``--out``, default ``.cache/cosmos3_policy_out``):
   * ``<out>_action.json``  predicted action (always written)
   * ``<out>.mp4``          decoded rollout video (when the plugin returns pixels)
+  * ``<out>_forward_inputs.pt``  Flow SDE NFT replay inputs when
+    ``--flow-noise-level`` is set
+  * ``<out>_receipt.json``  noise receipt when ``--noise-case-id`` is set
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 from pathlib import Path
 
@@ -189,6 +193,27 @@ def main() -> None:
     parser.add_argument("--guidance-scale", type=float, default=1.0)
     parser.add_argument("--flow-shift", type=float, default=10.0)
     parser.add_argument(
+        "--flow-noise-level",
+        type=float,
+        default=None,
+        help="Run Flow SDE policy rollout with this noise level and save NFT replay inputs.",
+    )
+    parser.add_argument(
+        "--noise-case-id",
+        default=None,
+        help="Enable case-addressed deterministic noise and save its receipt.",
+    )
+    parser.add_argument(
+        "--weights-version",
+        default="local",
+        help="Version label recorded in the noise receipt.",
+    )
+    parser.add_argument(
+        "--transform-version",
+        default="local",
+        help="Version label recorded in the noise receipt.",
+    )
+    parser.add_argument(
         "--use-karras-sigmas",
         choices=("auto", "true", "false"),
         default="auto",
@@ -218,6 +243,12 @@ def main() -> None:
     )
     parser.add_argument("--no-prompt-metadata", action="store_true")
     parser.add_argument("--out", default=".cache/cosmos3_policy_out")
+    parser.add_argument(
+        "--device",
+        choices=("cuda", "npu"),
+        default="cuda",
+        help="Execution device; expose the desired devices to the process",
+    )
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument(
         "--cfg",
@@ -233,8 +264,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is required.")
+    try:
+        from phyai.device import get_device_backend, parse_device
+
+        target = parse_device(args.device)
+        module = get_device_backend(target).module
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not module.is_available():
+        raise SystemExit(f"{target.type.upper()} is required.")
     if args.cfg not in (1, 2):
         raise SystemExit("--cfg must be 1 or 2.")
     if args.tp < 1:
@@ -292,7 +330,7 @@ def main() -> None:
                 decode_video=True,
             ),
             config=EngineConfig(
-                device=DeviceConfig(target="cuda", params_dtype=dtype),
+                device=DeviceConfig(target=args.device, params_dtype=dtype),
                 parallel=ParallelConfig(
                     outer=OuterParallelConfig(cfg_size=args.cfg),
                     dense=DenseParallelConfig(tp_size=args.tp),
@@ -307,7 +345,7 @@ def main() -> None:
     try:
         # Managed workers receive requests over a process pipe, so inputs are
         # built on the CPU; the inline engine takes them on the GPU directly.
-        request_device = "cpu" if engine.mode != "inline" else "cuda"
+        request_device = "cpu" if engine.mode != "inline" else args.device
         print("[processor] preprocessing ...")
         processor = Cosmos3PolicyProcessor(
             tokenizer_name_or_path=f"{args.checkpoint}/text_tokenizer",
@@ -347,6 +385,18 @@ def main() -> None:
         video_shape = pixel_to_latent_shape(
             processed.video_shape[0], processed.video_shape[1], processed.video_shape[2]
         )
+        noise_plan = None
+        if args.noise_case_id is not None:
+            from phyai.runtime import NoisePlan, runtime_versions
+
+            noise_plan = NoisePlan(
+                case_ids=(args.noise_case_id,),
+                weights_version=args.weights_version,
+                transform_version=args.transform_version,
+                runtime_version=json.dumps(
+                    runtime_versions(args.device), sort_keys=True
+                ),
+            )
         request = Cosmos3ActionRequest(
             text_ids=processed.text_ids,
             text_mask=processed.text_mask,
@@ -364,6 +414,8 @@ def main() -> None:
             num_inference_steps=args.steps,
             guidance_scale=args.guidance_scale,
             seed=args.seed,
+            flow_noise_level=args.flow_noise_level,
+            noise_plan=noise_plan,
         )
 
         print(
@@ -374,6 +426,31 @@ def main() -> None:
             f"executor={engine.mode}"
         )
         result = engine.step(request)
+        if args.flow_noise_level is not None:
+            if not isinstance(result, dict) or "forward_inputs" not in result:
+                raise RuntimeError(
+                    "--flow-noise-level requested but the result has no forward_inputs"
+                )
+            replay_path = f"{args.out}_forward_inputs.pt"
+            torch.save(
+                {
+                    key: value.detach().cpu() if torch.is_tensor(value) else value
+                    for key, value in result["forward_inputs"].items()
+                },
+                replay_path,
+            )
+            print(f"[saved] forward_inputs -> {replay_path}")
+        if args.noise_case_id is not None:
+            receipt = result.get("receipt") if isinstance(result, dict) else None
+            if receipt is None:
+                raise RuntimeError(
+                    "--noise-case-id requested but the result has no receipt"
+                )
+            receipt_path = f"{args.out}_receipt.json"
+            Path(receipt_path).write_text(
+                json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"[saved] receipt -> {receipt_path}")
 
         output = processor.postprocess(result)
         action = output["action"]
@@ -387,7 +464,11 @@ def main() -> None:
         print(f"[saved] action -> {action_path}")
 
         if "pixels" in output:
-            video_path = f"{args.out}.mp4"
+            video_path = (
+                f"{args.out}.pt"
+                if importlib.util.find_spec("av") is None
+                else f"{args.out}.mp4"
+            )
             _save_video(output["pixels"], video_path, args.fps)
             print(f"[saved] video -> {video_path}")
 

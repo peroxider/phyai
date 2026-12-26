@@ -41,33 +41,51 @@ Native-parity note (read before benchmarking against the reference):
   conditioning — I2V / I2AV — sets ``cond_latents`` + ``cond_frame_indexes`` on the
   request from VAE-encoded clean frames; see ``Cosmos3T2VScheduler.encode``.)
 
-Requires CUDA and a Cosmos3-Nano checkpoint.
+Requires CUDA or Ascend NPU and a Cosmos3-Nano checkpoint.
 
 Outputs (prefix set by ``--out``, default ``.cache/cosmos3_t2v``):
   * ``<out>.mp4``   decoded video — with an AAC audio track muxed in when ``--sound``
+  * ``<out>.pt``    fallback when PyAV is unavailable
+  * ``<out>.latents.pt`` pre-decode latents when ``--return-latents`` is set
+  * ``<out>.receipt.json`` noise receipt when ``--noise-case-id`` is set
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
+import json
 import math
 import time
+from pathlib import Path
 
 import torch
 
 
+def _sync_device(device: str) -> None:
+    from phyai.device import get_device_backend, parse_device
+
+    get_device_backend(parse_device(device)).module.synchronize()
+
+
 @contextlib.contextmanager
-def _timed(label: str, store: dict[str, float], *, synchronize_cuda: bool = False):
-    """Time a region in seconds (CUDA-synchronized) into ``store[label]``."""
+def _timed(
+    label: str,
+    store: dict[str, float],
+    *,
+    synchronize_cuda: bool = False,
+    device: str = "cuda",
+):
+    """Time a region in seconds (device-synchronized) into ``store[label]``."""
     if synchronize_cuda:
-        torch.cuda.synchronize()
+        _sync_device(device)
     t0 = time.perf_counter()
     try:
         yield
     finally:
         if synchronize_cuda:
-            torch.cuda.synchronize()
+            _sync_device(device)
         store[label] = time.perf_counter() - t0
 
 
@@ -106,7 +124,33 @@ def main() -> None:
         action="store_true",
         help="Also generate a joint audio stream (T2AV).",
     )
+    parser.add_argument(
+        "--return-latents",
+        action="store_true",
+        help="Save the pre-decode latents to <out>.latents.pt.",
+    )
+    parser.add_argument(
+        "--noise-case-id",
+        default=None,
+        help="Enable case-addressed deterministic noise and save its receipt.",
+    )
+    parser.add_argument(
+        "--weights-version",
+        default="local",
+        help="Version label recorded in the noise receipt.",
+    )
+    parser.add_argument(
+        "--transform-version",
+        default="local",
+        help="Version label recorded in the noise receipt.",
+    )
     parser.add_argument("--out", default=".cache/cosmos3_t2v")
+    parser.add_argument(
+        "--device",
+        choices=("cuda", "npu"),
+        default="cuda",
+        help="Execution device; expose the desired devices to the process",
+    )
     parser.add_argument("--tp", type=int, default=1)
     parser.add_argument(
         "--cfg",
@@ -122,8 +166,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is required.")
+    try:
+        from phyai.device import get_device_backend, parse_device
+
+        target = parse_device(args.device)
+        module = get_device_backend(target).module
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not module.is_available():
+        raise SystemExit(f"{target.type.upper()} is required.")
     if args.cfg not in (1, 2):
         raise SystemExit("--cfg must be 1 or 2.")
     if args.tp < 1:
@@ -168,9 +219,10 @@ def main() -> None:
                     flow_shift=args.flow_shift,
                     use_karras_sigmas=use_karras,
                     load_sound=(True if args.sound else None),
+                    return_latents=args.return_latents,
                 ),
                 config=EngineConfig(
-                    device=DeviceConfig(target="cuda", params_dtype=dtype),
+                    device=DeviceConfig(target=args.device, params_dtype=dtype),
                     parallel=ParallelConfig(
                         outer=OuterParallelConfig(cfg_size=args.cfg),
                         dense=DenseParallelConfig(tp_size=args.tp),
@@ -186,7 +238,7 @@ def main() -> None:
         # Managed workers receive requests over a process pipe, so inputs are
         # built on the CPU; the inline engine takes them on the GPU directly.
         managed = engine.mode != "inline"
-        request_device = "cpu" if managed else "cuda"
+        request_device = "cpu" if managed else args.device
         with _timed("preprocess", timings):
             # Native-aligned prompt: metadata-appended positive + structured negative
             # (built by the processor; see the native-parity note in the docstring).
@@ -210,6 +262,18 @@ def main() -> None:
             sound_frames = (
                 math.ceil(args.num_frames / args.fps * 25.0) if args.sound else None
             )
+            noise_plan = None
+            if args.noise_case_id is not None:
+                from phyai.runtime import NoisePlan, runtime_versions
+
+                noise_plan = NoisePlan(
+                    case_ids=(args.noise_case_id,),
+                    weights_version=args.weights_version,
+                    transform_version=args.transform_version,
+                    runtime_version=json.dumps(
+                        runtime_versions(args.device), sort_keys=True
+                    ),
+                )
             request = Cosmos3T2VRequest(
                 text_ids=cond.text_ids,
                 text_mask=cond.text_mask,
@@ -221,6 +285,7 @@ def main() -> None:
                 guidance_scale=args.guidance_scale,
                 seed=args.seed,
                 sound_frames=sound_frames,
+                noise_plan=noise_plan,
             )
 
         print(
@@ -228,17 +293,51 @@ def main() -> None:
             f"steps={args.steps} guidance={args.guidance_scale} "
             f"cfg={args.cfg} tp={args.tp} mode={engine.mode}"
         )
-        with _timed("inference", timings, synchronize_cuda=not managed):
+        with _timed(
+            "inference", timings, synchronize_cuda=not managed, device=args.device
+        ):
             result = engine.step(request)
+        latents = result.get("latents") if isinstance(result, dict) else None
+        if args.return_latents and latents is None:
+            raise RuntimeError(
+                "--return-latents requested but the result has no latents"
+            )
+        if args.noise_case_id is not None:
+            receipt = result.get("receipt") if isinstance(result, dict) else None
+            if receipt is None:
+                raise RuntimeError(
+                    "--noise-case-id requested but the result has no receipt"
+                )
+            receipt_path = f"{args.out}.receipt.json"
+            Path(receipt_path).write_text(
+                json.dumps(receipt, indent=2) + "\n", encoding="utf-8"
+            )
+            print(f"[saved] receipt -> {receipt_path}")
 
         postprocessor = Cosmos3GenerationPostProcessor(fps=args.fps)
-        out_mp4 = f"{args.out}.mp4"
+        out_path = f"{args.out}.mp4"
         with _timed("to_cpu", timings):
             media = postprocessor.postprocess(result)
         with _timed("encode", timings):
-            postprocessor.save_mp4(media, out_mp4)
+            if importlib.util.find_spec("av") is None:
+                out_path = f"{args.out}.pt"
+                payload = {
+                    "frames": media.frames,
+                    "video": media.video,
+                    "fps": args.fps,
+                }
+                if media.waveform is not None:
+                    payload["waveform"] = media.waveform
+                    payload["sample_rate"] = media.sample_rate
+                torch.save(payload, out_path)
+            else:
+                postprocessor.save_mp4(media, out_path)
+        if args.return_latents:
+            latent_path = f"{args.out}.latents.pt"
+            torch.save(latents.detach().cpu(), latent_path)
+            print(f"[saved] latents -> {latent_path}")
         print(
-            f"[saved] -> {out_mp4}"
+            f"[saved] -> {out_path}"
             + (
                 f" (+{media.sample_rate} Hz audio)"
                 if media.waveform is not None and media.sample_rate is not None
@@ -246,8 +345,8 @@ def main() -> None:
             )
         )
 
-        # --- timing breakdown (model_load = JuiceFS weight read; inference = denoise
-        # + VAE decode; to_cpu = GPU->CPU pixel transfer; encode = ffmpeg mp4) ---
+        # --- timing breakdown (model_load = weight read; inference = denoise +
+        # VAE decode; to_cpu = device->CPU pixel transfer; encode = mp4 or .pt) ---
         print("\n=== timing (seconds) ===")
         for label in ("model_load", "preprocess", "inference", "to_cpu", "encode"):
             if label in timings:

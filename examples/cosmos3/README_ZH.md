@@ -16,7 +16,7 @@ CUDA_VISIBLE_DEVICES=0 uv run python examples/cosmos3/run_cosmos3_staged.py \
     --output .cache/cosmos3/agibot.pt
 ```
 
-Demo 使用单张 GPU，依次运行 VLM → VAE encoder → DiT → VAE decoder。`--offload` 在每个阶段结束后将权重移回 CPU，文本 K/V 保留在 GPU。
+Demo 使用单张加速卡，依次运行 VLM → VAE encoder → DiT → VAE decoder。`--offload` 在每个阶段结束后将权重移回 CPU，文本 K/V 保留在执行设备。传入 `--device npu`（默认 `--device cuda`）可在昇腾 NPU 上运行同样的阶段；进程只应暴露一张加速卡。
 
 输出为 `.cache/cosmos3/agibot.mp4`（17 帧、560×640、10 FPS）和 `agibot.pt`（视频、latent、给定动作）。样例使用第一个动作 chunk，去噪 30 步，guidance 为 1，seed 为 0。
 
@@ -36,7 +36,7 @@ CUDA_VISIBLE_DEVICES=0 uv run python examples/cosmos3/run_cosmos3_staged.py \
 
 ## 查看性能
 
-测速时选择空闲 GPU。各阶段先运行 `--warmup` 次，再统计 `--repeat` 次，打印毫秒单位的 `run mean`（平均）、`median`（中位数）和 `min`（最小值）：
+测速时选择空闲加速卡。各阶段先运行 `--warmup` 次，再统计 `--repeat` 次，打印毫秒单位的 `run mean`（平均）、`median`（中位数）和 `min`（最小值）：
 
 | 日志阶段 | 统计内容 |
 | --- | --- |
@@ -47,7 +47,7 @@ CUDA_VISIBLE_DEVICES=0 uv run python examples/cosmos3/run_cosmos3_staged.py \
 
 看 DiT 延迟时，找 `Cosmos3 dit: run mean=... ms`，它不含 VLM 和 VAE。`weight load`、`offload` 单独统计。预热、阶段外的输入预处理和文件保存不计入 `run`，因此四个阶段耗时相加也不是整个程序的总延迟。
 
-默认开启 CUDA Graph。捕获日志如 `warmup=1 measured=0`，表示预热时捕获了图，计时期间没有重新捕获。保持其他参数相同，加上 `--no-cuda-graph` 可对比 eager 性能。
+默认开启设备图。捕获日志如 `warmup=1 measured=0`，表示预热时捕获了图，计时期间没有重新捕获。保持其他参数相同，加上 `--no-cuda-graph` 可对比 eager 性能。
 
 ## AgiBot 帧对比
 

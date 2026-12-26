@@ -1,4 +1,4 @@
-"""Run Cosmos3 as VLM -> VAE encoder -> DiT -> VAE decoder on one GPU.
+"""Run Cosmos3 as VLM -> VAE encoder -> DiT -> VAE decoder on one accelerator.
 
     CUDA_VISIBLE_DEVICES=0 uv run python examples/cosmos3/run_cosmos3_staged.py \\
         --checkpoint /path/to/Cosmos3-Nano \\
@@ -10,10 +10,11 @@ It generates a 17-frame video at 10 FPS with 30 denoise steps. The sample JSON
 resolves its image and action paths relative to itself. See README.md or
 README_ZH.md for the recorded Framework/PHYAI frame comparison.
 
---offload moves each stage's weights back to CPU after use. VLM K/V stay on GPU
-until the next prefill or engine.close(). CUDA graphs are enabled by default for
-the VAE encoder, complete DiT denoise loop, and VAE decoder. --no-cuda-graph runs
-these stages eagerly. Moving weights releases the corresponding graphs first.
+--offload moves each stage's weights back to CPU after use. VLM K/V stay on the
+execution device until the next prefill or engine.close(). Device graphs are
+enabled by default for the VAE encoder, complete DiT denoise loop, and VAE
+decoder. --no-cuda-graph runs these stages eagerly. Moving weights releases the
+corresponding graphs first. --device selects cuda (default) or npu.
 
 Default inputs are synthetic RGB clips. --latent-input skips the VAE encoder and
 uses fake latents directly. Both routes use the prompt and six latent shapes in
@@ -27,7 +28,8 @@ point to local files, as in assets/agibot_forward_dynamics.json. It supplies
 its prompt, resolution, embodiment, FPS, seed and sampling settings; --steps and
 --seed can override them. This path supports guidance=1 and uses the public
 Framework's noise and timestep conventions. Choose a checkpoint trained for that
-sample's domain. The output includes a tensor file and an MP4 beside it.
+sample's domain. The output includes a tensor file and an MP4 beside it
+(or a .pt video payload when PyAV is unavailable).
 Forward-dynamics samples predict video from supplied actions; their saved actions
 are the input conditions. Each invocation generates one action chunk.
 
@@ -40,6 +42,7 @@ and, for DiT, the complete denoise loop. Weight load/offload times are separate.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 from dataclasses import asdict
 from pathlib import Path
 
@@ -47,6 +50,7 @@ import torch
 import torch.nn.functional as F
 
 from phyai import Engine, EngineArgs
+from phyai.device import get_device_backend, parse_device
 from phyai.engine_config import DeviceConfig, EngineConfig, RuntimeConfig
 from phyai.models.cosmos3.configuration_cosmos3 import Cosmos3Config
 from phyai.models.cosmos3.main_cosmos3_staged import Cosmos3StagedArgs
@@ -102,6 +106,12 @@ def main() -> None:
         help="Offload only VLM weights after prefill",
     )
     parser.add_argument(
+        "--device",
+        choices=("cuda", "npu"),
+        default="cuda",
+        help="Execution device; expose one device to the process",
+    )
+    parser.add_argument(
         "--cuda-graph",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -135,8 +145,18 @@ def main() -> None:
     args = parser.parse_args()
     if min(args.steps or 10, args.warmup, args.repeat) < 1 or args.steps == 0:
         parser.error("--steps, --warmup and --repeat must be positive")
-    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
-        parser.error("Expose exactly one GPU with CUDA_VISIBLE_DEVICES")
+    try:
+        target = parse_device(args.device)
+        module = get_device_backend(target).module
+    except RuntimeError as exc:
+        parser.error(str(exc))
+    if not module.is_available() or module.device_count() != 1:
+        visible = (
+            "CUDA_VISIBLE_DEVICES"
+            if target.type == "cuda"
+            else "ASCEND_RT_VISIBLE_DEVICES"
+        )
+        parser.error(f"Expose exactly one {target.type.upper()} device with {visible}")
     if args.output.suffix != ".pt":
         parser.error("--output must end in .pt; the MP4 is saved beside it")
 
@@ -173,7 +193,7 @@ def main() -> None:
                 timing_runs=args.repeat,
             ),
             config=EngineConfig(
-                device=DeviceConfig(target="cuda", params_dtype=torch.bfloat16),
+                device=DeviceConfig(target=args.device, params_dtype=torch.bfloat16),
                 runtime=RuntimeConfig(use_cuda_graph=args.cuda_graph, num_threads=2),
             ),
         )
@@ -249,9 +269,18 @@ def main() -> None:
             (0, pixels.shape[-1] % 2, 0, pixels.shape[-2] % 2, 0, 0),
             mode="replicate",
         )
-        postprocessor = Cosmos3GenerationPostProcessor(fps=sample.fps if sample else 24)
+        fps = sample.fps if sample else 24
+        postprocessor = Cosmos3GenerationPostProcessor(fps=fps)
+        media = postprocessor.postprocess(video_for_file)
         video_path = args.output.with_suffix(".mp4")
-        postprocessor.save_mp4(postprocessor.postprocess(video_for_file), video_path)
+        if importlib.util.find_spec("av") is None:
+            video_path = args.output.with_name(f"{args.output.stem}_video.pt")
+            torch.save(
+                {"frames": media.frames, "video": media.video, "fps": fps},
+                video_path,
+            )
+        else:
+            postprocessor.save_mp4(media, video_path)
         logger.info(
             "Saved action %s and video %s to %s",
             tuple(actions.shape),

@@ -18,8 +18,10 @@ CUDA_VISIBLE_DEVICES=0 uv run python examples/cosmos3/run_cosmos3_staged.py \
     --output .cache/cosmos3/agibot.pt
 ```
 
-The demo runs VLM → VAE encoder → DiT → VAE decoder on one GPU. `--offload` moves
-each stage's weights to CPU after use; text K/V stay on GPU.
+The demo runs VLM → VAE encoder → DiT → VAE decoder on one accelerator. `--offload`
+moves each stage's weights to CPU after use; text K/V stay on the execution device.
+Pass `--device npu` instead of the default `--device cuda` to run the same stages on
+Ascend NPU; expose one accelerator to the process.
 
 The output is `.cache/cosmos3/agibot.mp4` (17 frames, 560×640, 10 FPS) and
 `agibot.pt` (video, latents, and supplied actions). The bundled sample uses the
@@ -45,7 +47,7 @@ and VAE decoder still run.
 
 ## Read the timings
 
-Choose an idle GPU for timing. Each stage prints `run mean`, `median`, and `min`
+Choose an idle accelerator for timing. Each stage prints `run mean`, `median`, and `min`
 in milliseconds after `--warmup` runs, over `--repeat` measured runs:
 
 | Log stage | What is measured |
@@ -60,7 +62,7 @@ For DiT latency, read `Cosmos3 dit: run mean=... ms`; it excludes VLM and VAE.
 stages, and file saving are excluded from `run`, so adding stage times does not
 give the full program latency.
 
-CUDA Graph is enabled by default. A capture log such as `warmup=1 measured=0`
+Device graphs are enabled by default. A capture log such as `warmup=1 measured=0`
 means a graph was captured during warmup and no new graph was captured while
 timing. Add `--no-cuda-graph` to the same command for an eager comparison.
 
