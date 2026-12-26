@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import os
 import random
+import threading
+from contextlib import contextmanager
+from collections.abc import Iterator
 
 import torch
 
@@ -36,6 +39,40 @@ logger = get_logger(__name__)
 ACCELERATOR_DEVICE_TYPES: frozenset[str] = frozenset(
     {"cuda", "npu", "mlu", "musa", "xpu"}
 )
+
+
+_dtype_lock = threading.Lock()
+# The first entry is the caller's dtype, followed by live engines in startup order.
+_dtype_stack: dict[object, torch.dtype] = {}
+
+
+@contextmanager
+def engine_default_dtype(dtype: torch.dtype) -> Iterator[None]:
+    """Restore the most recent live engine's dtype, even after out-of-order closes."""
+    token = object()
+    with _dtype_lock:
+        previous = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        if not _dtype_stack or previous != next(reversed(_dtype_stack.values())):
+            # A caller changed the process default. Older owners no longer control it.
+            _dtype_stack.clear()
+            _dtype_stack[None] = previous
+        _dtype_stack[token] = dtype
+    try:
+        yield
+    finally:
+        with _dtype_lock:
+            if _dtype_stack and torch.get_default_dtype() != next(
+                reversed(_dtype_stack.values())
+            ):
+                _dtype_stack.clear()
+            if token in _dtype_stack:
+                active = token is next(reversed(_dtype_stack))
+                del _dtype_stack[token]
+                if active:
+                    torch.set_default_dtype(next(reversed(_dtype_stack.values())))
+                if len(_dtype_stack) == 1:
+                    _dtype_stack.clear()
 
 
 def init_threads(*, device_type: str, num_threads: int | None = None) -> int:
@@ -174,6 +211,7 @@ def local_rank() -> int:
 __all__ = [
     "ACCELERATOR_DEVICE_TYPES",
     "disable_grad",
+    "engine_default_dtype",
     "init_seed",
     "init_threads",
     "local_rank",

@@ -8,22 +8,31 @@ from __future__ import annotations
 
 import os
 import random
+from contextlib import ExitStack
 
 import numpy as np
 import pytest
 import torch
 
-from phyai.utils.torch_setup import disable_grad, init_seed, init_threads, local_rank
+from phyai.utils.torch_setup import (
+    engine_default_dtype,
+    disable_grad,
+    init_seed,
+    init_threads,
+    local_rank,
+)
 
 
 @pytest.fixture(autouse=True)
 def _restore_torch_globals():
     threads = torch.get_num_threads()
+    dtype = torch.get_default_dtype()
     grad = torch.is_grad_enabled()
     saved_env = dict(os.environ)
     yield
     torch.set_num_threads(threads)
     torch.set_grad_enabled(grad)
+    torch.set_default_dtype(dtype)
     os.environ.clear()
     os.environ.update(saved_env)
 
@@ -74,3 +83,36 @@ def test_local_rank_reads_the_launcher_env_and_falls_back_to_zero():
     assert local_rank() == 0
     os.environ.pop("LOCAL_RANK")
     assert local_rank() == 0
+
+
+def test_engine_dtype_restores_caller_after_setup_failure():
+    torch.set_default_dtype(torch.float32)
+    with pytest.raises(RuntimeError, match="failed"):
+        with engine_default_dtype(torch.bfloat16):
+            assert torch.empty(0).dtype == torch.bfloat16
+            with engine_default_dtype(torch.float16):
+                assert torch.empty(0).dtype == torch.float16
+            assert torch.empty(0).dtype == torch.bfloat16
+            raise RuntimeError("failed")
+    assert torch.randn(1).dtype == torch.float32
+
+
+@pytest.mark.parametrize("second", [torch.bfloat16, torch.float16])
+def test_engine_dtype_out_of_order_close(second):
+    torch.set_default_dtype(torch.float32)
+    with ExitStack() as first:
+        first.enter_context(engine_default_dtype(torch.bfloat16))
+        with engine_default_dtype(second):
+            first.close()
+            assert torch.get_default_dtype() == second
+    assert torch.get_default_dtype() == torch.float32
+
+
+def test_engine_dtype_respects_external_change():
+    torch.set_default_dtype(torch.float32)
+    with engine_default_dtype(torch.bfloat16):
+        torch.set_default_dtype(torch.float64)
+        with engine_default_dtype(torch.float16):
+            assert torch.get_default_dtype() == torch.float16
+        assert torch.get_default_dtype() == torch.float64
+    assert torch.get_default_dtype() == torch.float64

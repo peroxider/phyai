@@ -11,7 +11,7 @@ from concurrent.futures import Future
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar, Generator
 from datetime import timedelta
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace, dataclass
 from enum import Enum
 
@@ -42,7 +42,12 @@ from phyai.parallel.dist import init_dist
 from phyai.utils.logging import configure_logging
 from phyai.utils.env_setup import init_env, set_ulimit, init_process_debug
 from phyai.kernel.bootstrap import reset_kernel_selector, initialize_kernel_system
-from phyai.utils.torch_setup import init_seed, disable_grad, init_threads
+from phyai.utils.torch_setup import (
+    init_seed,
+    disable_grad,
+    init_threads,
+    engine_default_dtype,
+)
 from phyai.runtime.policy_pair import PolicyPair
 from phyai.runtime.tensor_dump import (
     TensorDumper,
@@ -314,7 +319,14 @@ class EngineCore:
                 f"unknown plugin {name!r}; registered: {list(cls.registered())!r}."
             ) from error
 
+    _dtype_scope: ExitStack | None = None
+
     def __init__(self, args: EngineArgs) -> None:
+        with ExitStack() as startup:
+            self._initialize(args, startup)
+            self._dtype_scope = startup.pop_all()
+
+    def _initialize(self, args: EngineArgs, startup: ExitStack) -> None:
         # Resolve the plugin contract before touching CUDA or distributed state.
         # Invalid public arguments should fail without allocating a process group.
         entry_cls = self.plugin_class(args.plugin)
@@ -359,7 +371,7 @@ class EngineCore:
         # 4. Bind the worker before initializing libraries on the selected device.
         with self._stage("device"):
             bind_device(self.device)
-            torch.set_default_dtype(self.config.device.params_dtype)
+            startup.enter_context(engine_default_dtype(self.config.device.params_dtype))
             if device_type == "cuda":
                 init_cublas(allow_tf32=self.config.runtime.allow_tf32)
                 if self.config.runtime.allow_cudnn_tf32 is not None:
@@ -400,24 +412,24 @@ class EngineCore:
                     warmed = P.warmup_collectives()
                 if warmed:
                     logger.info_rank0("warmed collectives on groups %s", warmed)
+
+            # 7. Initialize kernel selection.
+            with self._stage("kernel"):
+                self.kernel_selector = initialize_kernel_system(
+                    self.config.kernel,
+                    device=self.device,
+                    model=ModelContext(family=args.plugin),
+                )
+
+            # 8. Initialize the selected model plugin.
+            self.entry = entry_cls()
             rollback.pop_all()
-
-        # 7. Initialize kernel selection.
-        with self._stage("kernel"):
-            self.kernel_selector = initialize_kernel_system(
-                self.config.kernel,
-                device=self.device,
-                model=ModelContext(family=args.plugin),
-            )
-
-        # 8. Initialize the selected model plugin.
-        self.entry = entry_cls()
         self._model_lock = threading.Lock()
         self._weight_update_lock = threading.Lock()
         self._weight_update_state = _WeightUpdateState.IDLE
         self._version = 0
-        quant_plan = self.kernel_selector.policy.quant_plan
         try:
+            quant_plan = self.kernel_selector.policy.quant_plan
             with (
                 self._stage("plugin_setup"),
                 use_quant_plan(
@@ -428,6 +440,21 @@ class EngineCore:
             self._version = self.entry.initial_weight_version
             if type(self._version) is not int or self._version < 0:
                 raise ValueError("Invalid initial weight version")
+
+            # 9. Finalize kernel choices and attach debugging hooks.
+            if self.config.runtime.freeze_kernel_choices:
+                freeze_kernel_choices()
+
+            if self._dump_enabled:
+                self._dumper = self._build_dumper()
+
+            free_now = available_memory_bytes(self.device)
+            logger.info_rank0(
+                "Engine ready (plugin=%s). total=%.2fs free=%s GiB",
+                args.plugin,
+                time.perf_counter() - self._t_start,
+                format_gib(free_now),
+            )
         except BaseException as error:
             try:
                 self.close()
@@ -436,21 +463,6 @@ class EngineCore:
                     f"Failed to release partially initialized engine: {cleanup}"
                 )
             raise
-
-        # 9. Finalize kernel choices and attach debugging hooks.
-        if self.config.runtime.freeze_kernel_choices:
-            freeze_kernel_choices()
-
-        if self._dump_enabled:
-            self._dumper = self._build_dumper()
-
-        free_now = available_memory_bytes(self.device)
-        logger.info_rank0(
-            "Engine ready (plugin=%s). total=%.2fs free=%s GiB",
-            args.plugin,
-            time.perf_counter() - self._t_start,
-            format_gib(free_now),
-        )
 
     @contextmanager
     def _stage(self, name: str) -> Generator[None]:
@@ -558,13 +570,14 @@ class EngineCore:
                 self._require_usable()
                 raise RuntimeError("A weight update is already active.")
             self._model_lock.acquire()
+            # A plugin can open its session before cancellation reaches the
+            # caller. Discard that session and release the lock on every exit.
+            self._weight_update_state = _WeightUpdateState.UPDATING_CLEAN
             try:
-                self._require_usable()
                 assert self.entry is not None
                 self.entry.begin_weight_update()
-                self._weight_update_state = _WeightUpdateState.UPDATING_CLEAN
-            except Exception:
-                self._model_lock.release()
+            except BaseException:
+                self._abort_weight_update_locked()
                 raise
 
     def update_weights(
@@ -604,21 +617,29 @@ class EngineCore:
                 finish_versioned = getattr(
                     self.entry, "finish_versioned_weight_update", None
                 )
-                if (
-                    finish_versioned is not None
-                    and version is not None
-                    and type(version) is not int
-                ):
-                    raise TypeError("Versioned updates require an integer version")
-                next_version = self._version + 1 if version is None else int(version)
-                if finish_versioned is None:
+                prepare = getattr(self.entry, "prepare_versioned_weight_update", None)
+                next_version = self._version + 1 if version is None else version
+                if prepare is None and finish_versioned is None:
+                    next_version = int(next_version)
                     if validation:
                         raise TypeError(
                             "Entry does not support versioned weight validation"
                         )
                     report = self.entry.finish_weight_update()
                 else:
-                    report = finish_versioned(next_version, **validation)
+                    # Include local validation in the plugin's collective vote.
+                    transaction = (
+                        prepare(next_version, **validation)
+                        if prepare is not None
+                        else nullcontext()
+                    )
+                    with transaction as report:
+                        if type(next_version) is not int:
+                            raise TypeError(
+                                "Versioned updates require an integer version"
+                            )
+                        if prepare is None:
+                            report = finish_versioned(next_version, **validation)
             except BaseException:
                 self._abort_weight_update_locked()
                 raise
@@ -710,6 +731,8 @@ class EngineCore:
             except BaseException as error:
                 if close_error is None:
                     close_error = error
+            if self._dtype_scope is not None:
+                self._dtype_scope.close()
         if close_error is not None:
             raise close_error
 
@@ -907,12 +930,15 @@ class Engine:
         *,
         priority: int = 0,
         deadline: float | None = None,
+        min_execution_s: float = 0.0,
         replica_id: int | None = None,
     ) -> Future[Any]:
         """Submit a request and return a backend-independent Future.
 
         With SchedulingConfig, deadline is an absolute monotonic time. Higher
         priority wins. Cancellation discards an already running result.
+        A positive min_execution_s requires a deadline and reserves that many
+        seconds for execution at dispatch. It does not shorten the result deadline.
         The scheduler's ScheduledFuture.dispatch records replica_id, batch_size
         and queue_s once a replica takes the request.
         Without scheduling, on the inline backend a queued request can still be
@@ -927,9 +953,18 @@ class Engine:
             return future
         if self._scheduler is not None:
             return self._scheduler.submit(
-                request, priority=priority, deadline=deadline, replica_id=replica_id
+                request,
+                priority=priority,
+                deadline=deadline,
+                min_execution_s=min_execution_s,
+                replica_id=replica_id,
             )
-        if priority or deadline is not None or replica_id is not None:
+        if (
+            priority
+            or deadline is not None
+            or replica_id is not None
+            or min_execution_s
+        ):
             raise ValueError(
                 "Request controls require Engine(scheduling=SchedulingConfig(...))"
             )
