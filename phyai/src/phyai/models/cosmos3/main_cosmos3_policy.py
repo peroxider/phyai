@@ -453,6 +453,7 @@ class Cosmos3PolicyEntry(Entry):
         expected_shard: Cosmos3ShardManifest | None = None,
         expected_shards: tuple[Cosmos3ShardManifest, ...] | None = None,
         batch_finite_checks: bool = False,
+        allow_missing: bool = False,
         **unknown,
     ) -> Iterator[Cosmos3WeightReceipt]:
         if self.weight_update is None or self.scheduler is None:
@@ -473,7 +474,10 @@ class Cosmos3PolicyEntry(Entry):
                     raise TypeError("Versioned updates require an integer version")
                 if type(batch_finite_checks) is not bool:
                     raise TypeError("batch_finite_checks must be a bool")
+                if type(allow_missing) is not bool:
+                    raise TypeError("allow_missing must be a bool")
                 metadata["batch_finite_checks"] = batch_finite_checks
+                metadata["allow_missing"] = allow_missing
                 if expected_shards is not None:
                     if expected_shard is not None:
                         raise ValueError(
@@ -491,6 +495,7 @@ class Cosmos3PolicyEntry(Entry):
                     hash_content=hash_content,
                     expected_shard=expected_shard,
                     batch_finite_checks=batch_finite_checks,
+                    allow_missing=allow_missing,
                 )
                 self.scheduler.runner.invalidate_cache()
                 if self._prefix_digest is not None:
@@ -527,6 +532,7 @@ def restore_cosmos3_weights(
     expected_shards: tuple[Cosmos3ShardManifest, ...] | None = None,
     version: int | None = None,
     batch_finite_checks: bool = False,
+    allow_missing: bool = False,
     **unknown: object,
 ) -> Cosmos3WeightReceipt:
     """Restore local buckets with one replica vote covering loading and validation.
@@ -544,6 +550,8 @@ def restore_cosmos3_weights(
         # Reject mismatched options inside the collective error path.
         if unknown:
             raise TypeError(f"Unknown restore options: {sorted(unknown)}")
+        if type(allow_missing) is not bool:
+            raise TypeError("allow_missing must be a bool")
         if expected_shards is None:
             raise ValueError("Coordinated restore requires expected_shards")
         engine.begin_weight_update()
@@ -563,6 +571,7 @@ def restore_cosmos3_weights(
         version=version,
         expected_shards=expected_shards,
         batch_finite_checks=batch_finite_checks,
+        allow_missing=allow_missing,
     )
 
 
