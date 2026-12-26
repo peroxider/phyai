@@ -3,6 +3,8 @@
 Run one torchrun job per replica. Model collectives stay within each job.
 A dedicated trusted TCPStore shares only timing signals, manifests and QC
 summaries. Each replica reads a distinct shard on all its ranks in order.
+For --fixed-global, split the complete single-replica baseline across jobs.
+This reports time and worker hours separately from fixed-per-replica efficiency.
 """
 
 from __future__ import annotations
@@ -109,16 +111,30 @@ def workload_manifest(args):
 
 
 def manifest(args):
-    return dict(**workload_manifest(args), slots=args.slot_ids)
+    return dict(
+        **workload_manifest(args),
+        slots=args.slot_ids,
+        fixed_global=getattr(args, "fixed_global", False),
+    )
 
 
 def validate(shards, baseline, run_id):
     spec = shards[0]["spec"]
+    fixed = shards[0].get("fixed_global", False)
+    if type(fixed) is not bool:
+        raise ValueError("Invalid fixed-global mode")
     width = spec["tp"] * spec["cp"] * spec["cfg"]
     slots = set()
     ids = set()
     for shard in shards:
-        if shard["spec"] != spec or len(shard["cases"]) != spec["count"]:
+        count = len(shard["cases"])
+        expected = dict(spec, count=count) if fixed else spec
+        if (
+            not count
+            or shard.get("fixed_global", False) is not fixed
+            or shard["spec"] != expected
+            or count != expected["count"]
+        ):
             raise ValueError("Replica model, runtime or workload differs")
         if len(shard["slots"]) != width:
             raise ValueError("Provide one placement ID per rank")
@@ -131,30 +147,71 @@ def validate(shards, baseline, run_id):
                 raise ValueError("Duplicate case across the scaling workload")
             ids.add(case["case_id"])
     if len(shards) == 1:
+        if fixed:
+            raise ValueError("Use --fixed-global only for a multi-replica comparison")
         if baseline is not None:
             raise ValueError("A single replica generates the baseline")
         return
+    baseline_count = len(ids) if fixed else spec["count"]
     if (
         not baseline
         or baseline["run_id"] == run_id
         or len(baseline["shards"]) != 1
-        or baseline["shards"][0]["spec"] != spec
-        or baseline["shards"][0]["cases"] != shards[0]["cases"]
+        or baseline["shards"][0]["spec"] != dict(spec, count=baseline_count)
         or baseline["replica_size"] != width
         or baseline["total_workers"] != width
-        or not baseline["quality_passed"]
+        or baseline["quality_passed"] is not True
+        or baseline.get("global_cases", baseline_count) != baseline_count
+        or baseline.get("workload_mode", "per_replica") != "per_replica"
+        or any(
+            baseline.get(k) != spec.get(k)
+            for k in ("device", "profile", "torch", "runtime_versions")
+        )
         or len(baseline["windows"]) != spec["rounds"]
     ):
-        raise ValueError("Expected a matching single-replica baseline and first shard")
+        raise ValueError("Expected a matching single-replica baseline")
+    validate(baseline["shards"], None, baseline["run_id"])
+    reference = baseline["shards"][0]["cases"]
+    if fixed:
+        # Placement and order can change, but every original input must run once.
+        cases = [case for shard in shards for case in shard["cases"]]
+        if sorted(map(encode, cases)) != sorted(map(encode, reference)):
+            raise ValueError("Fixed global workload differs from the baseline")
+    elif reference != shards[0]["cases"]:
+        raise ValueError("First shard differs from the single-replica baseline")
     for window in baseline["windows"]:
         if (
             window["failed"]
-            or window["qualified"] != spec["count"]
+            or window["qualified"] != baseline_count
             or not math.isfinite(window["wall_s"])
             or window["wall_s"] <= 0
-            or window["qualified_per_s"] != spec["count"] / window["wall_s"]
+            or window["qualified_per_s"] != baseline_count / window["wall_s"]
+            or window["worker_seconds"] != width * window["wall_s"]
         ):
             raise ValueError("Incomplete or invalid baseline window")
+
+
+def fixed_work_comparison(windows, baseline):
+    """Summarize paired windows only when both runs completed all cases."""
+    pairs = []
+    for current, reference in zip(windows, baseline["windows"], strict=True):
+        pairs.append(
+            dict(
+                baseline_wall_s=reference["wall_s"],
+                wall_s=current["wall_s"],
+                baseline_worker_hours=reference["worker_seconds"] / 3600,
+                worker_hours=current["worker_seconds"] / 3600,
+                speedup=reference["wall_s"] / current["wall_s"],
+                worker_hours_ratio=current["worker_seconds"]
+                / reference["worker_seconds"],
+            )
+        )
+    summary = {"pairs": pairs}
+    for key in ("speedup", "worker_hours_ratio"):
+        values = [pair[key] for pair in pairs]
+        summary[f"median_{key}"] = float(np.median(values))
+        summary[f"{key}_ci95"] = median_interval(values)
+    return summary
 
 
 def summarize(run_id, shards, windows, baseline):
@@ -171,8 +228,7 @@ def summarize(run_id, shards, windows, baseline):
             or window["wall_s"] <= 0
             or len(set(window["failed"])) != len(window["failed"])
             or not set(window["failed"]).issubset(ids)
-            or window["qualified"] + len(window["failed"])
-            != spec["count"] * len(shards)
+            or window["qualified"] + len(window["failed"]) != len(ids)
         ):
             raise ValueError("Incomplete scaling window")
         window["qualified_per_s"] = window["qualified"] / window["wall_s"]
@@ -185,18 +241,31 @@ def summarize(run_id, shards, windows, baseline):
         runtime_versions=spec.get("runtime_versions"),
         replica_size=width,
         total_workers=total,
+        global_cases=len(ids),
+        workload_mode="fixed_global"
+        if shards[0].get("fixed_global")
+        else "per_replica",
         shards=shards,
         windows=windows,
         quality_passed=all(not w["failed"] for w in windows),
     )
     if baseline:
+        result.update(
+            baseline_run_id=baseline["run_id"],
+            baseline_sha256=hashlib.sha256(encode(baseline)).hexdigest(),
+        )
+        if result["workload_mode"] == "fixed_global":
+            result["fixed_global_comparison"] = (
+                fixed_work_comparison(windows, baseline)
+                if result["quality_passed"]
+                else None
+            )
+            return result
         ratios = [
             w["qualified_per_s"] * b["wall_s"] / (len(shards) * b["qualified"])
             for w, b in zip(windows, baseline["windows"], strict=True)
         ]
         result.update(
-            baseline_run_id=baseline["run_id"],
-            baseline_sha256=hashlib.sha256(encode(baseline)).hexdigest(),
             paired_efficiencies=ratios,
             median_efficiency=float(np.median(ratios)),
             efficiency_ci95=median_interval(ratios),
@@ -344,6 +413,11 @@ def main():
     p.add_argument("--control-host", default="127.0.0.1")
     p.add_argument("--control-port", type=int, default=29650)
     p.add_argument("--baseline", type=Path)
+    p.add_argument(
+        "--fixed-global",
+        action="store_true",
+        help="Partition the full baseline case set across replicas",
+    )
     for k, v in dict(
         tp=1, cp=1, cfg=1, replicas=1, replica_id=0, warmup=20, rounds=3, timeout_s=1800
     ).items():
@@ -357,6 +431,8 @@ def main():
     ):
         p.add_argument("--" + k, action="store_true")
     args = p.parse_args()
+    if args.fixed_global and args.replicas < 2:
+        p.error("--fixed-global requires at least two replicas")
     rank = int(os.getenv("RANK", "0"))
     width = args.tp * args.cp * args.cfg
     if (
@@ -391,6 +467,7 @@ def main():
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
     shard = manifest(args)
     shards = control.register(shard, baseline, args.run_id)
+    global_cases = sum(len(s["cases"]) for s in shards)
     folder = args.output / f"replica-{args.replica_id}"
     if rank == 0:
         folder.mkdir(parents=True, exist_ok=False)
@@ -410,7 +487,7 @@ def main():
                     dict(
                         wall_s=elapsed,
                         failed=failed,
-                        qualified=len(shard["cases"]) * args.replicas - len(failed),
+                        qualified=global_cases - len(failed),
                     )
                 )
         control.finish()

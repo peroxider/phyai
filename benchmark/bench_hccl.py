@@ -59,7 +59,6 @@ def benchmark(
         device=device,
     )
     if op == "all_reduce":
-        inplace_x = x.clone()
 
         def native():
             out = x.clone()
@@ -92,14 +91,24 @@ def benchmark(
     def engine():
         return collective(x, group="world")
 
+    # Use a prime-length ramp so swapping adjacent elements or aligned blocks
+    # within a rank is observable. Keep the reduction sums exact in FP32.
+    width = count if op == "all_reduce" else count // world
+    period = 4093
+    pattern = torch.arange(period, device=device, dtype=x.dtype).repeat(
+        (width + period - 1) // period
+    )[:width]
+    reduced = pattern * world if op != "all_gather" else None
     # Vary every payload so stale buffers cannot pass. Validate outside timing
     # and agree on all ranks before any process exits the collective sequence.
     checks = []
     for step in range(iterations):
-        x.fill_(rank + 1 + step)
+        offset = rank + 1 + step
         if op == "reduce_scatter":
             for i, part in enumerate(x.chunk(world)):
-                part.add_(i)
+                torch.add(pattern, offset + i, out=part)
+        else:
+            torch.add(pattern, offset, out=x)
         actual = engine()
         expected = native()
         if (
@@ -112,18 +121,19 @@ def benchmark(
             if op == "all_gather":
                 valid = torch.stack(
                     [
-                        part.eq(i + 1 + step).all()
+                        part.eq(pattern + (i + 1 + step)).all()
                         for i, part in enumerate(expected.chunk(world))
                     ]
                 ).all()
             else:
                 total = world * (world + 1) // 2 + world * step
-                valid = expected.eq(
-                    total + (rank * world if op == "reduce_scatter" else 0)
-                ).all()
+                if op == "reduce_scatter":
+                    total += rank * world
+                valid = expected.eq(reduced + total).all()
             valid = valid & actual.eq(expected).all()
         checks.append(valid)
         del actual, expected
+    del pattern, reduced
     flags = torch.stack(checks).int()
     dist.all_reduce(flags, op=dist.ReduceOp.MIN)
     if not flags.all().item():
@@ -131,10 +141,13 @@ def benchmark(
         raise RuntimeError(
             f"{op} failed correctness at {mib} MiB in iterations {failed}"
         )
+    if op == "all_reduce":
+        # Repeated in-place sums of nonzero data overflow FP32 on eight ranks
+        # during the timed loop. Zero is a fixed point for every world size.
+        inplace_x = torch.zeros_like(x)
     samples = []
     for index in range(rounds):
         if op == "all_reduce":
-            inplace_x.fill_(rank + 1)
             inplace_s = measure(native_inplace, device, iterations)
         else:
             inplace_s = None
@@ -187,6 +200,7 @@ def benchmark(
         backend=str(dist.get_backend()),
         warmup=20,
         verified_iterations=len(checks),
+        verification_pattern="rank-step-ramp-4093",
         rounds=samples,
         native_mib_s=median(s["native_mib_s"] for s in samples),
         phyai_mib_s=median(s["phyai_mib_s"] for s in samples),

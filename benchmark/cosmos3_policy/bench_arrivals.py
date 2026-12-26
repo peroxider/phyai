@@ -195,6 +195,7 @@ def main():
     p.add_argument("--native", type=Path)
     p.add_argument("--flow-shift", type=float, default=10.0)
     p.add_argument("--wait-ms", type=float, default=2.0)
+    p.add_argument("--prefer-full-batches", action="store_true")
     p.add_argument("--precompute-unipc", action="store_true")
     for key, default in dict(
         replicas=2, batch=4, warmup=20, rounds=3, max_pending=128, inline_cpu_bytes=0
@@ -259,6 +260,7 @@ def main():
             scheduling = SchedulingConfig(
                 max_batch_size=args.batch if batching else 1,
                 batch_wait_s=args.wait_ms / 1000 if batching else 0,
+                prefer_full_batches=batching and args.prefer_full_batches,
                 max_pending=args.max_pending,
             )
             cycle = monotonic()

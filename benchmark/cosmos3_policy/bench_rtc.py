@@ -25,6 +25,7 @@ from phyai import DeploymentConfig, Engine, EngineArgs, EngineConfig, Scheduling
 from phyai.kernel.device import probe_device
 from phyai.models.cosmos3.main_cosmos3_policy import Cosmos3PolicyArgs
 from phyai.runtime import runtime_versions
+from phyai.server.scheduling import InsufficientBudgetError
 from phyai.server.worker_supervisor import WorkerSupervisorConfig
 
 if __package__:
@@ -35,15 +36,31 @@ else:
 
 def summarize(rows, *, deadline):
     counts = Counter(row["status"] for row in rows)
-    valid = [row["ms"] for row in rows if row["status"] in ("ok", "late")]
+    responses = [row for row in rows if row["status"] in ("ok", "late")]
+
+    def percentiles(key):
+        values = [row.get(key) for row in responses]
+        complete = bool(values) and None not in values
+        return {
+            f"p{p}": float(np.percentile(values, p)) if complete else None
+            for p in (50, 95, 99)
+        }
+
     return {
         "requests": len(rows),
         "status": dict(counts),
         "miss_rate": (len(rows) - counts["ok"]) / len(rows) if deadline else None,
         # Discarded work has no observed successful response latency.
-        "response_ms": {
-            f"p{p}": float(np.percentile(valid, p)) if valid else None
-            for p in (50, 95, 99)
+        "response_ms": percentiles("ms"),
+        "phases_ms": {
+            key: percentiles(key)
+            for key in (
+                "dispatch_lag_ms",
+                "admission_ms",
+                "queue_ms",
+                "assignment_to_start_ms",
+                "start_to_response_ms",
+            )
         },
         "samples": sorted(rows, key=lambda row: row["index"]),
     }
@@ -58,7 +75,16 @@ def arrival(request, kind, round_index, index):
 
 
 def run_load(
-    engine, online, offline, count, period, budget, *, round_index=0, shared=False
+    engine,
+    online,
+    offline,
+    count,
+    period,
+    budget,
+    *,
+    round_index=0,
+    shared=False,
+    min_execution_s=0.0,
 ):
     events = SimpleQueue()
 
@@ -66,6 +92,8 @@ def run_load(
         finished = monotonic()
         status = "ok"
         dispatch = getattr(future, "dispatch", None)
+        assigned = getattr(dispatch, "assigned_at", None)
+        started = getattr(future, "started_at", None)
         expected = request.noise_plan
         fingerprints = None
         try:
@@ -108,6 +136,8 @@ def run_load(
                     for stream in fingerprints.values()
                 ):
                     status = "wrong_noise"
+        except InsufficientBudgetError:
+            status = "insufficient_budget"
         except TimeoutError:
             status = "timeout"
         except Exception as error:
@@ -122,6 +152,15 @@ def run_load(
                     case_ids=expected.case_ids,
                     replica_id=dispatch.replica_id if dispatch else None,
                     queue_ms=dispatch.queue_s * 1000 if dispatch else None,
+                    admission_ms=(assigned - submitted - dispatch.queue_s) * 1000
+                    if assigned is not None
+                    else None,
+                    assignment_to_start_ms=(started - assigned) * 1000
+                    if started is not None and assigned is not None
+                    else None,
+                    start_to_response_ms=(finished - started) * 1000
+                    if started is not None and status in ("ok", "late")
+                    else None,
                     noise=fingerprints,
                     status=status,
                 ),
@@ -137,9 +176,9 @@ def run_load(
             sleep(delay)
         request = arrival(online, "online", round_index, i)
         submitted = monotonic()
-        engine.submit(request, priority=1, deadline=due + budget).add_done_callback(
-            partial(complete, "online", i, due, submitted, request)
-        )
+        engine.submit(
+            request, priority=1, deadline=due + budget, min_execution_s=min_execution_s
+        ).add_done_callback(partial(complete, "online", i, due, submitted, request))
         if offline is not None:
             request = arrival(offline, "offline", round_index, i)
             submitted = monotonic()
@@ -188,6 +227,9 @@ def aggregate(rounds):
         summary[name] = {
             "requests": total,
             "misses": misses,
+            "insufficient_budget": sum(
+                r["status"].get("insufficient_budget", 0) for r in runs
+            ),
             "miss_rate": misses / total,
         }
     # A dropped or rejected request must not improve the reported comparison.
@@ -213,6 +255,7 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--period-ms", type=float, required=True)
     parser.add_argument("--budget-ms", type=float, required=True)
+    parser.add_argument("--min-execution-ms", type=float, default=0.0)
     parser.add_argument("--offline-steps", type=int, required=True)
     parser.add_argument("--inline-cpu-bytes", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=20)
@@ -222,6 +265,10 @@ def main():
         "--shared", action="store_true", help="Disable replica partitioning"
     )
     args = parser.parse_args()
+    if not 0 <= args.min_execution_ms < args.budget_ms:
+        parser.error(
+            "Minimum execution time must be nonnegative and below the request budget"
+        )
     if (
         any(not math.isfinite(v) or v <= 0 for v in (args.period_ms, args.budget_ms))
         or min(args.offline_steps, args.warmup, args.requests, args.rounds) < 1
@@ -254,6 +301,7 @@ def main():
         "device": args.device,
         "period_ms": args.period_ms,
         "budget_ms": args.budget_ms,
+        "min_execution_ms": args.min_execution_ms,
         "warmup": args.warmup,
         "online_steps": online.num_inference_steps,
         "offline_steps": args.offline_steps,
@@ -291,6 +339,7 @@ def main():
                     args.budget_ms / 1000,
                     round_index=index,
                     shared=args.shared,
+                    min_execution_s=args.min_execution_ms / 1000,
                 )
             results["comparison"] = compare(**results)
             report["rounds"].append(results)

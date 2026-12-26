@@ -250,6 +250,7 @@ def run_engines(args, cases, spec):
         flow_shift=args.flow_shift,
         precompute_unipc=args.precompute_unipc,
         encode_first_frame_only=args.encode_first_frame_only,
+        skip_unused_video=args.skip_unused_video,
         cache_conditions=not args.no_condition_cache,
     )
     core = EngineCore(EngineArgs("cosmos3_policy", policy, config))
@@ -267,6 +268,7 @@ def run_engines(args, cases, spec):
         runner.use_cuda_graph = enabled and config.runtime.use_cuda_graph
         scheduler.unipc_factory.precompute = enabled and policy.precompute_unipc
         scheduler.encode_first_frame_only = enabled and policy.encode_first_frame_only
+        core.entry.skip_unused_video = enabled and policy.skip_unused_video
 
     try:
         if policy.encode_first_frame_only and not all(
@@ -283,6 +285,11 @@ def run_engines(args, cases, spec):
                 response = core.step(case)
                 check_receipt(case, response["receipt"], spec)
                 receipt = response["receipt"]
+                if (
+                    bool(receipt["settings"].get("action_only_steps"))
+                    != core.entry.skip_unused_video
+                ):
+                    raise ValueError("Unexpected action-only execution")
                 if (
                     receipt["settings"]["device"].split(":")[0]
                     != args.device.split(":")[0]
@@ -316,6 +323,7 @@ def run_engines(args, cases, spec):
                 cache_conditions=scheduler.runner.cache_conditions,
                 precompute_unipc=scheduler.unipc_factory.precompute,
                 encode_first_frame_only=scheduler.encode_first_frame_only,
+                skip_unused_video=core.entry.skip_unused_video,
                 graph_requested=scheduler.runner.use_cuda_graph,
                 peak_allocated_bytes=[],
             )
@@ -492,6 +500,7 @@ def main():
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--precompute-unipc", action="store_true")
     parser.add_argument("--encode-first-frame-only", action="store_true")
+    parser.add_argument("--skip-unused-video", action="store_true")
     parser.add_argument("--no-condition-cache", action="store_true")
     parser.add_argument(
         "--measure-denoise",

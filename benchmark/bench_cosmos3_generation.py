@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from dataclasses import replace
 
@@ -189,7 +190,8 @@ class CollectiveInventory:
     captured custom-op calls pass through it once.
     """
 
-    def __init__(self):
+    def __init__(self, group: str | None = None):
+        self.group = group
         self.ops = {}
         self._original = None
 
@@ -199,6 +201,8 @@ class CollectiveInventory:
 
         def execute(**kwargs):
             result = original(**kwargs)
+            if self.group is not None and kwargs["group"] != self.group:
+                return result
             name = "phyai::" + kwargs["op"].value
             row = self.ops.setdefault(
                 name,
@@ -270,9 +274,18 @@ def profile_generation(core, request):
     backend = torch.get_device_module(device)
     baseline = None
     peaks = []
+    rotary_bytes = []
 
-    def start(module, inputs):
+    def start(module, inputs, kwargs):
         nonlocal baseline
+        # Conditions already exist before the GEN allocator baseline. Count
+        # backing storage so a narrow view retaining a full grid is visible.
+        condition = inputs[2] if len(inputs) >= 3 else kwargs.get("condition")
+        if condition is not None:
+            storage = [tensor.untyped_storage() for tensor in condition.freqs_gen]
+            rotary_bytes.append(
+                sum({s.data_ptr(): s.nbytes() for s in storage}.values())
+            )
         if device.type != "cpu":
             backend.synchronize()
             baseline = backend.memory_allocated(device)
@@ -286,19 +299,47 @@ def profile_generation(core, request):
             peaks.append(backend.max_memory_allocated(device) - baseline)
 
     transformer = core.entry.transformer
-    pre = transformer.register_forward_pre_hook(start)
-    post = transformer.register_forward_hook(finish)
-    try:
+    layers = getattr(transformer, "gen_layers", ())
+    projection_calls = max_tokens = max_storage = 0
+
+    def projection(module, inputs, output):
+        nonlocal projection_calls, max_tokens, max_storage
+        # SP gathers inside the projection. The limit applies to its local input.
+        tokens = inputs[0].size(0 if transformer.sequence_parallel else 1)
+        projection_calls += 1
+        max_tokens = max(max_tokens, tokens)
+        max_storage = max(max_storage, output[0].untyped_storage().nbytes())
+
+    with ExitStack() as hooks, CollectiveInventory("attention_cp") as exchanges:
+        hooks.enter_context(
+            transformer.register_forward_pre_hook(start, with_kwargs=True)
+        )
+        hooks.enter_context(transformer.register_forward_hook(finish))
+        for layer in layers:
+            hooks.enter_context(
+                layer.mlp.gate_up_proj.register_forward_hook(projection)
+            )
         core.step(request)
-    finally:
-        pre.remove()
-        post.remove()
     if not peaks:
         raise RuntimeError("No eager Cosmos3 GEN forwards observed")
-    return dict(
+    result = dict(
         forwards=len(peaks),
         peak_increment_bytes=max(peaks) if device.type != "cpu" else None,
     )
+    if rotary_bytes:
+        result["rotary_storage_bytes"] = max(rotary_bytes)
+    if layers:
+        if projection_calls < len(layers) * len(peaks):
+            raise RuntimeError("Missing GEN gate/up projection calls")
+        result.update(
+            gate_up_calls=projection_calls,
+            max_local_mlp_tokens=max_tokens,
+            gate_up_storage_bytes=max_storage,
+            cp_gather_output_bytes=exchanges.ops.get("phyai::all_gather", {}).get(
+                "max_output_bytes", 0
+            ),
+        )
+    return result
 
 
 @torch.inference_mode()
@@ -326,6 +367,7 @@ def run(core, args, cases):
             for q, receipt, _ in cases
         ],
         "memory_bytes": memory_inventory(core.entry),
+        "gen_mlp_chunk_size": core.entry.transformer.gen_layers[0].mlp_chunk_size,
         "warmup": args.warmup,
         "max_pixel_error": args.max_pixel_error,
         "rounds": [],
@@ -451,6 +493,7 @@ def generation_args(args) -> EngineArgs:
         precompute_unipc=args.precompute_unipc,
         stream_vae_decode=args.stream_vae_decode,
         batch_vae_decode=args.batch_vae_decode,
+        gen_mlp_chunk_size=getattr(args, "gen_mlp_chunk_size", None),
     )
     return EngineArgs("cosmos3", plugin, config)
 
@@ -461,6 +504,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("cases", nargs="+", type=Path)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--gen-mlp-chunk-size", type=int)
     parser.add_argument(
         "--max-pixel-error",
         type=float,

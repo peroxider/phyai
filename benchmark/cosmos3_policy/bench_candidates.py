@@ -2,7 +2,8 @@
 
 Pass a JSON Cosmos3ActionRequest (including noise_plan with four case_ids)
 and a safetensors file containing its four prompt tensors and one observation
-(cond_video_pixels or cond_video_latents). Use a singleton batch throughout.
+(cond_video_pixels or cond_video_latents). Optional injected UniPC noise
+has one row per case. All other tensors have one row.
 Run with and without --precompute-unipc for a separate solver ablation.
 Use torchrun with TP * CP ranks and an unindexed device for one replica.
 For CP comparisons use --eager in both runs and hold TP and inputs fixed.
@@ -57,13 +58,27 @@ def requests_for_cases(metadata: dict, tensors: dict[str, torch.Tensor]):
     shared = Cosmos3ActionRequest(
         **fields, **tensors, noise_plan=plan, candidate_count=4
     )
+    noise = {
+        key: tensors[key]
+        for key in ("initial_video_noise", "initial_action_noise")
+        if key in tensors
+    }
+    if any(value.ndim == 0 or value.shape[0] != 4 for value in noise.values()):
+        raise ValueError("Expected one injected noise row per candidate")
     single = replace(
-        shared, candidate_count=1, noise_plan=replace(plan, case_ids=plan.case_ids[:1])
+        shared,
+        candidate_count=1,
+        noise_plan=replace(plan, case_ids=plan.case_ids[:1]),
+        **{key: value[:1] for key, value in noise.items()},
     )
     repeated = replace(
         shared,
         candidate_count=1,
-        **{name: value.repeat_interleave(4, dim=0) for name, value in tensors.items()},
+        **{
+            name: value.repeat_interleave(4, dim=0)
+            for name, value in tensors.items()
+            if name not in noise
+        },
     )
     return {"single": single, "repeated": repeated, "shared": shared}
 
@@ -157,7 +172,7 @@ def scheduling_decision(
     )
 
 
-def measure(fn, device, warmup, repeats):
+def measure(fn, device, warmup, repeats, *, align_steps=False):
     backend = torch.get_device_module(device)
     sync = backend.synchronize
     distributed = dist.is_initialized() and dist.get_world_size() > 1
@@ -165,12 +180,14 @@ def measure(fn, device, warmup, repeats):
     samples = []
     for index in range(warmup + repeats):
         if index == warmup:
-            if distributed:
+            if distributed and not align_steps:
                 dist.barrier()
             sync()
             if track_memory:
                 baseline = backend.memory_allocated(device)
                 backend.reset_peak_memory_stats(device)
+        if distributed and align_steps:
+            dist.barrier()
         sync()
         start = time.perf_counter_ns()
         result = fn()
@@ -201,28 +218,35 @@ def measure(fn, device, warmup, repeats):
 
 
 @torch.inference_mode()
-def benchmark(core, requests, warmup, repeats):
+def benchmark(core, requests, warmup, repeats, *, shared_first=False):
     if warmup < 1 or repeats < 1:
         raise ValueError("Warmup and measured iterations must be positive")
     scheduler = core.entry.scheduler
     device = scheduler.device
-    results = {}
-    reference = None
-    for name, request in requests.items():
+    results = {"shared_first": shared_first}
+    actions = {}
+    order = ("shared", "repeated") if shared_first else ("repeated", "shared")
+    for name in ("single", *order):
+        request = requests[name]
+        count = len(request.noise_plan.case_ids)
 
         def encode():
-            # Measure cold conditioning independently of graph capture and denoising.
+            # A new prompt misses the text cache but can reuse the position grid.
+            scheduler.runner.reset()
+            scheduler.runner._condition_cache.clear()
             observation = (
-                scheduler.vae_runner.encode(request.cond_video_pixels)
+                scheduler.encode_observation(request)[0]
                 if request.cond_video_pixels is not None
                 else request.cond_video_latents.to(device, scheduler.dtype)
             )
-            prefix = scheduler.transformer.encode_condition(
-                request.text_ids.to(device),
-                request.text_mask.to(device),
+            prefix = scheduler.runner.condition(
+                "cond",
+                request.text_ids,
+                request.text_mask,
                 request.video_shape,
                 request.fps,
                 action_len=request.action_chunk,
+                batch_size=count,
             )
             return observation, prefix
 
@@ -236,23 +260,17 @@ def benchmark(core, requests, warmup, repeats):
 
         timing = measure(infer, device, warmup, repeats)
         output = infer()
-        actions = output["action"].float().cpu()
+        action = output["action"].float().cpu().clone()
         receipt = output["receipt"]
-        if not torch.isfinite(actions).all():
+        if not torch.isfinite(action).all():
             raise ValueError("Nonfinite action")
-        count = len(request.noise_plan.case_ids)
-        if actions.shape[0] != count or receipt["case_ids"] != list(
-            request.noise_plan.case_ids
+        if (
+            action.shape != (count, request.action_chunk, request.raw_action_dim)
+            or receipt["case_ids"] != list(request.noise_plan.case_ids)
+            or receipt["settings"]["candidate_count"] != request.candidate_count
         ):
             raise ValueError("Candidate rows do not match the request")
-        if name == "repeated":
-            reference = actions, receipt["noise"]
-        if name == "shared":
-            if reference[1] != receipt["noise"]:
-                raise ValueError("Inconsistent noise streams")
-            results["action_max_abs_error"] = (
-                (actions - reference[0]).abs().max().item()
-            )
+        actions[name] = action
         results[name] = {
             "condition": condition,
             "end_to_end": timing,
@@ -261,6 +279,27 @@ def benchmark(core, requests, warmup, repeats):
         }
         del output
     base, shared = results["repeated"], results["shared"]
+    expected = base["receipt"]
+    if shared["receipt"] != {
+        **expected,
+        "settings": {**expected["settings"], "candidate_count": 4},
+    }:
+        raise ValueError("K=4 noise, versions or execution settings differ")
+    noise = expected["noise"]
+    streams = noise["streams"]
+    if not streams or any(len(stream["sha256"]) != 4 for stream in streams.values()):
+        raise ValueError("Incomplete candidate noise fingerprints")
+    if results["single"]["receipt"]["noise"] != {
+        **noise,
+        "streams": {
+            key: {**stream, "sha256": stream["sha256"][:1]}
+            for key, stream in streams.items()
+        },
+    }:
+        raise ValueError("Single candidate did not use the first K=4 noise row")
+    delta = actions["shared"] - actions["repeated"]
+    results["action_max_abs_error"] = delta.abs().max().item()
+    results["action_rmse"] = delta.square().mean().sqrt().item()
     results["condition_reduction"] = (
         1 - shared["condition"]["p50_ms"] / base["condition"]["p50_ms"]
     )
@@ -275,29 +314,88 @@ def benchmark_receipts(core, request, warmup, repeats, *, recorded_first):
     """Hold the noise generator, case, solver and graph configuration fixed."""
     if request.flow_noise_level is not None or request.command is not None:
         raise ValueError("Receipt measurement requires unpaired deployment UniPC")
-    result = {}
+    scheduler = core.entry.scheduler
+    result = {"recorded_first": recorded_first}
     actions = {}
     for record in (recorded_first, not recorded_first):
         case = replace(request, record_receipt=record)
         name = "recorded" if record else "unrecorded"
         result[name] = measure(
-            lambda: core.step(case), core.entry.scheduler.device, warmup, repeats
+            lambda: core.step(case), scheduler.device, warmup, repeats
         )
+        # Capture the last timed execution before the untimed parity request
+        # resets the active graph bucket. Neither arm pays for this inspection.
+        result[name]["execution"] = {
+            **scheduler.runner.execution_receipt(scheduler.cfg_size),
+            "dtype": str(scheduler.dtype),
+            "weight_version": core.entry.weight_version,
+        }
         response = core.step(case)
         if record:
             result["receipt"] = response["receipt"]
             if response["receipt"]["case_ids"] != list(request.noise_plan.case_ids):
                 raise ValueError("Receipt case mismatch")
             response = response["action"]
+        if response.shape != (1, request.action_chunk, request.raw_action_dim):
+            raise ValueError("Expected one complete action chunk")
         actions[name] = response.detach().cpu().clone()
     if not torch.isfinite(actions["recorded"]).all() or not torch.equal(
         actions["recorded"], actions["unrecorded"]
     ):
         raise ValueError("Recording changed actions or produced nonfinite outputs")
     recorded, plain = result["recorded"], result["unrecorded"]
+    if recorded["execution"] != plain["execution"] or any(
+        result["receipt"][key] != value for key, value in recorded["execution"].items()
+    ):
+        raise ValueError("Receipt arms used different execution settings")
     result["throughput_regression"] = 1 - sum(plain["ms"]) / sum(recorded["ms"])
     result["p99_increase"] = recorded["p99_ms"] / plain["p99_ms"] - 1
     return result
+
+
+def receipt_decision(report):
+    """Evaluate recording cost only, independently of closed-loop quality."""
+    rounds = report["rounds"]
+    pending = []
+    if not (report["run_id"] or "").strip():
+        pending.append("Missing run ID")
+    receipt = rounds[0]["receipt"]
+    settings = receipt["settings"]
+    if any(
+        device.partition(":")[0] != "npu"
+        for device in (report["device"], settings["device"])
+    ):
+        pending.append("Ascend measurements required")
+    if settings["mode"] != "policy":
+        pending.append("A deployment policy request is required")
+    if report["warmup"] < 20 or report["repeats"] < 1000 or len(rounds) < 3:
+        pending.append(
+            "Need 20 warmups and 1000 requests per arm for at least 3 rounds"
+        )
+    if any(r["receipt"] != receipt for r in rounds):
+        raise ValueError("Deployment receipt changed across paired rounds")
+    decisions = {}
+    for metric, limit in (("throughput_regression", 0.02), ("p99_increase", 0.03)):
+        interval = report["round_bootstrap_95"][metric]
+        reasons = pending.copy()
+        status = "pending"
+        if interval is None:
+            reasons.append("No paired interval")
+        elif not reasons:
+            low, high = interval
+            # Compare ratios to avoid rejecting a boundary such as 1.03 - 1.
+            if 1 + high <= 1 + limit:
+                status = "pass"
+            elif 1 + low > 1 + limit:
+                status = "fail"
+            else:
+                reasons.append("Paired interval crosses threshold")
+        decisions[metric] = dict(status=status, maximum=limit, reasons=reasons)
+    statuses = {item["status"] for item in decisions.values()}
+    status = "pass" if statuses == {"pass"} else "pending"
+    if "fail" in statuses:
+        status = "fail"
+    return dict(baseline="unrecorded", status=status, decisions=decisions)
 
 
 def main():
@@ -311,6 +409,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=1000)
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--precompute-unipc", action="store_true")
+    parser.add_argument("--encode-first-frame-only", action="store_true")
+    parser.add_argument("--skip-unused-video", action="store_true")
     parser.add_argument(
         "--receipt-ablation",
         action="store_true",
@@ -353,6 +453,8 @@ def main():
         weight_strict=True,
         encode_video=requests["single"].cond_video_pixels is not None,
         precompute_unipc=args.precompute_unipc,
+        encode_first_frame_only=args.encode_first_frame_only,
+        skip_unused_video=args.skip_unused_video,
     )
     core = EngineCore(EngineArgs("cosmos3_policy", policy, config))
     try:
@@ -370,10 +472,17 @@ def main():
             metrics = ("throughput_regression", "p99_increase")
         else:
             rounds = [
-                benchmark(core, requests, args.warmup, args.repeats)
-                for _ in range(args.rounds)
+                benchmark(
+                    core, requests, args.warmup, args.repeats, shared_first=i % 2 == 1
+                )
+                for i in range(args.rounds)
             ]
-            metrics = ("condition_reduction", "throughput_gain", "action_max_abs_error")
+            metrics = (
+                "condition_reduction",
+                "throughput_gain",
+                "action_max_abs_error",
+                "action_rmse",
+            )
         profile = probe_device(config.device.target)
         report = {
             "run_id": args.run_id,
@@ -398,6 +507,8 @@ def main():
                 key: median_interval([r[key] for r in rounds]) for key in metrics
             },
         }
+        if args.receipt_ablation:
+            report["recording_overhead"] = receipt_decision(report)
         if world == 1 or dist.get_rank() == 0:
             args.output.write_text(
                 json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"

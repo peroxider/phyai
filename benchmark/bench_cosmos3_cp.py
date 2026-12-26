@@ -22,6 +22,7 @@ else:
 
 def manifest(args):
     workload = workload_manifest(args)
+    workload["spec"]["gen_mlp_chunk_size"] = getattr(args, "gen_mlp_chunk_size", None)
     cases = workload["cases"]
     if len({case["case_id"] for case in cases}) != len(cases):
         raise ValueError("Duplicate CP case")
@@ -64,6 +65,20 @@ def collect(folder, workload, cp, repeats):
     times = []
     peaks = []
     request_peaks = []
+    rotary_sizes = []
+    gate_sizes = []
+    gather_sizes = []
+    limit = spec.get("gen_mlp_chunk_size")
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("Invalid GEN MLP chunk size")
+
+    # Older manifests predate both projection profiling and the chunk option.
+    def matches_limit(record):
+        if "gen_mlp_chunk_size" not in spec:
+            return record.get("gen_mlp_chunk_size") is None
+        value = record.get("gen_mlp_chunk_size", ...)
+        return type(value) is type(limit) and value == limit
+
     fingerprints = []
     for rank in range(world):
         data = json.loads((folder / f"rank-{rank}.json").read_text(encoding="utf-8"))
@@ -75,6 +90,7 @@ def collect(folder, workload, cp, repeats):
             or data.get("profile") != spec["profile"]
             or data.get("runtime_versions") != spec.get("runtime_versions")
             or data["warmup"] != spec["warmup"]
+            or not matches_limit(data)
             or data["quality_passed"] is not True
             or data["max_pixel_error"] != spec["max_pixel_error"]
             or len(data["rounds"]) != 1
@@ -86,8 +102,27 @@ def collect(folder, workload, cp, repeats):
             raise ValueError("Incomplete measurement window")
         for profile in profiles:
             peak = profile["peak_increment_bytes"]
+            rotary = profile.get("rotary_storage_bytes")
+            if type(rotary) is not int or rotary <= 0:
+                raise ValueError("Missing GEN rotary storage measurement")
+            rotary_sizes.append(rotary)
             if type(profile["forwards"]) is not int or profile["forwards"] < 1:
                 raise ValueError("Missing GEN forwards")
+            if "gen_mlp_chunk_size" in spec:
+                tokens = profile.get("max_local_mlp_tokens")
+                gate = profile.get("gate_up_storage_bytes")
+                calls = profile.get("gate_up_calls")
+                gather = profile.get("cp_gather_output_bytes")
+                if (
+                    any(type(v) is not int or v <= 0 for v in (tokens, gate, calls))
+                    or calls < profile["forwards"]
+                    or (limit is not None and tokens > limit)
+                    or type(gather) is not int
+                    or (gather != 0 if cp == 1 else gather <= 0)
+                ):
+                    raise ValueError("Invalid GEN projection or CP gather measurement")
+                gate_sizes.append(gate)
+                gather_sizes.append(gather)
             if spec["device"] != "cpu":
                 if type(peak) is not int or peak <= 0:
                     raise ValueError("Missing GEN memory measurement")
@@ -103,6 +138,7 @@ def collect(folder, workload, cp, repeats):
                 or not valid_quality(sample["quality"], spec["max_pixel_error"])
                 or receipt["case_ids"] != [cases[index]["case_id"]]
                 or receipt["parallel"] != layout
+                or not matches_limit(receipt)
                 or receipt["graph_bucket"] is not None
                 or not receipt["batch_vae_decode"]
                 or receipt["stream_vae_decode"] != spec["stream_vae_decode"]
@@ -152,6 +188,9 @@ def collect(folder, workload, cp, repeats):
         max_ms=max(times),
         max_rank_gen_increment_bytes=max(peaks, default=None),
         max_rank_request_increment_bytes=max(request_peaks, default=None),
+        max_rank_rotary_storage_bytes=max(rotary_sizes),
+        max_rank_gate_up_storage_bytes=max(gate_sizes, default=None),
+        max_rank_cp_gather_output_bytes=max(gather_sizes, default=None),
     ), fingerprints
 
 
@@ -181,6 +220,8 @@ def launch(args, folder, cp, *, profile_gen=True):
         "--repeats",
         str(args.repeats),
     ]
+    if getattr(args, "gen_mlp_chunk_size", None) is not None:
+        command.extend(["--gen-mlp-chunk-size", str(args.gen_mlp_chunk_size)])
     if profile_gen:
         command.append("--profile-gen")
     for flag in (
@@ -203,14 +244,19 @@ def summary(pairs):
         latency_increase=float(np.median(latency)),
         latency_increase_95=median_interval(latency),
     )
-    for scope in ("gen", "request"):
-        key = f"max_rank_{scope}_increment_bytes"
+    for metric in (
+        "gen_increment",
+        "request_increment",
+        "rotary_storage",
+        "gate_up_storage",
+    ):
+        key = f"max_rank_{metric}_bytes"
         values = [(p["cp1"][key], p["cp2"][key]) for p in pairs]
         missing = [v is None for pair in values for v in pair]
         if any(missing) and not all(missing):
             raise ValueError("Partial memory results")
         changes = [] if all(missing) else [1 - b / a for a, b in values]
-        name = f"{scope}_increment_reduction"
+        name = f"{metric}_reduction"
         result[name] = float(np.median(changes)) if changes else None
         result[name + "_95"] = median_interval(changes) if changes else None
     return result
@@ -224,6 +270,7 @@ def main():
     parser.add_argument("--device", required=True, choices=["cpu", "cuda", "npu"])
     parser.add_argument("--environment-id", required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--gen-mlp-chunk-size", type=int)
     parser.add_argument("--max-pixel-error", type=float)
     for name, default in (
         ("tp", 1),
@@ -239,6 +286,7 @@ def main():
     if (
         min(args.tp, args.warmup, args.rounds) < 1
         or args.cfg not in (1, 2)
+        or (args.gen_mlp_chunk_size is not None and args.gen_mlp_chunk_size < 1)
         or args.repeats < len(args.cases)
         or not args.environment_id.strip()
         or not args.run_id.strip()
