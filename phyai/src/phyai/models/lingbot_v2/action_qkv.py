@@ -3,43 +3,53 @@
 from __future__ import annotations
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
 
 _MAX_ROW_STRIDE = (2**31 - 1) // 50  # Keep all 50 rows within signed 32-bit offsets.
 
 
-@triton.jit
-def _promote_qkv_rope(
-    packed,
-    cos,
-    sin,
-    q,
-    k,
-    v,
-    ROW_STRIDE: tl.constexpr,
-    COS_STRIDE: tl.constexpr,
-    SIN_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    token = tl.program_id(0)
-    block = tl.program_id(1)
-    offset = block * BLOCK + tl.arange(0, BLOCK)
-    row = packed + token * ROW_STRIDE
-    value = tl.load(row + offset).to(tl.float32)
-    if block < 40 * 128 // BLOCK:
-        channel = offset % 128
-        partner = tl.load(row + (offset ^ 64)).to(tl.float32)
-        rotated = tl.where(channel < 64, -partner, partner)
-        c = tl.load(cos + token * COS_STRIDE + channel)
-        s = tl.load(sin + token * SIN_STRIDE + channel)
-        result = value * c + rotated * s
-        if block < 32 * 128 // BLOCK:
-            tl.store(q + token * (32 * 128) + offset, result)
+if triton is not None:
+
+    @triton.jit
+    def _promote_qkv_rope(
+        packed,
+        cos,
+        sin,
+        q,
+        k,
+        v,
+        ROW_STRIDE: tl.constexpr,
+        COS_STRIDE: tl.constexpr,
+        SIN_STRIDE: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        token = tl.program_id(0)
+        block = tl.program_id(1)
+        offset = block * BLOCK + tl.arange(0, BLOCK)
+        row = packed + token * ROW_STRIDE
+        value = tl.load(row + offset).to(tl.float32)
+        if block < 40 * 128 // BLOCK:
+            channel = offset % 128
+            partner = tl.load(row + (offset ^ 64)).to(tl.float32)
+            rotated = tl.where(channel < 64, -partner, partner)
+            c = tl.load(cos + token * COS_STRIDE + channel)
+            s = tl.load(sin + token * SIN_STRIDE + channel)
+            result = value * c + rotated * s
+            if block < 32 * 128 // BLOCK:
+                tl.store(q + token * (32 * 128) + offset, result)
+            else:
+                tl.store(k + token * (8 * 128) + offset - 32 * 128, result)
         else:
-            tl.store(k + token * (8 * 128) + offset - 32 * 128, result)
-    else:
-        tl.store(v + token * (8 * 128) + offset - 40 * 128, value)
+            tl.store(v + token * (8 * 128) + offset - 40 * 128, value)
+
+else:
+    _promote_qkv_rope = None
 
 
 def try_fused_action_qkv_rope(
@@ -47,7 +57,8 @@ def try_fused_action_qkv_rope(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
     """Promote a single 50-token Action chunk and apply full-width NeoX RoPE."""
     if (
-        packed.shape != (1, 50, 48 * 128)
+        _promote_qkv_rope is None
+        or packed.shape != (1, 50, 48 * 128)
         or packed.dtype != torch.bfloat16
         or packed.layout != torch.strided
         or not packed.is_cuda

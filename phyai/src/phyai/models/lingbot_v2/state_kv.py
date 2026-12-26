@@ -5,8 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:
+    triton = None
+    tl = None
 
 from phyai.layers.attention.paged.backends.sdpa import SdpaPagedBackend, SdpaPagedPlan
 from phyai.layers.attention.paged.base import (
@@ -21,31 +26,38 @@ from phyai.layers.attention.paged.base import (
 _PACKED_KV_LENGTHS = (229, 230, 232, 233, 234, 238)
 
 
-@triton.jit
-def _pack_state_kv(
-    keys,
-    values,
-    indices,
-    keys_out,
-    values_out,
-    LENGTH: tl.constexpr,
-    SLOTS: tl.constexpr,
-):
-    head = tl.program_id(0)
-    token = tl.program_id(1) * 8 + tl.arange(0, 8)
-    channel = tl.arange(0, 128)
-    valid = token < LENGTH
-    slot = tl.load(indices + token, mask=valid, other=0).to(tl.int64)
-    in_bounds = (slot >= 0) & (slot < SLOTS)
-    tl.device_assert(~valid | in_bounds, "State KV slot index out of range")
-    source = (slot[:, None] * 8 + head) * 128 + channel[None, :]
-    load_mask = (valid & in_bounds)[:, None]
-    k = tl.load(keys + source, mask=load_mask, other=0)
-    v = tl.load(values + source, mask=load_mask, other=0)
-    for replica in tl.static_range(4):
-        dest = ((head * 4 + replica) * LENGTH + token[:, None]) * 128 + channel[None, :]
-        tl.store(keys_out + dest, k, mask=valid[:, None])
-        tl.store(values_out + dest, v, mask=valid[:, None])
+if triton is not None:
+
+    @triton.jit
+    def _pack_state_kv(
+        keys,
+        values,
+        indices,
+        keys_out,
+        values_out,
+        LENGTH: tl.constexpr,
+        SLOTS: tl.constexpr,
+    ):
+        head = tl.program_id(0)
+        token = tl.program_id(1) * 8 + tl.arange(0, 8)
+        channel = tl.arange(0, 128)
+        valid = token < LENGTH
+        slot = tl.load(indices + token, mask=valid, other=0).to(tl.int64)
+        in_bounds = (slot >= 0) & (slot < SLOTS)
+        tl.device_assert(~valid | in_bounds, "State KV slot index out of range")
+        source = (slot[:, None] * 8 + head) * 128 + channel[None, :]
+        load_mask = (valid & in_bounds)[:, None]
+        k = tl.load(keys + source, mask=load_mask, other=0)
+        v = tl.load(values + source, mask=load_mask, other=0)
+        for replica in tl.static_range(4):
+            dest = ((head * 4 + replica) * LENGTH + token[:, None]) * 128 + channel[
+                None, :
+            ]
+            tl.store(keys_out + dest, k, mask=valid[:, None])
+            tl.store(values_out + dest, v, mask=valid[:, None])
+
+else:
+    _pack_state_kv = None
 
 
 @dataclass(frozen=True)
@@ -60,7 +72,8 @@ class StateWorkspaceSdpaBackend(SdpaPagedBackend):
         self, plan: SdpaPagedPlan, stream: torch.cuda.Stream
     ) -> SdpaPagedPlan:
         if (
-            plan.q_offsets != (0, 1)
+            _pack_state_kv is None
+            or plan.q_offsets != (0, 1)
             or len(plan.kv_offsets) != 2
             or plan.kv_offsets[1] not in _PACKED_KV_LENGTHS
             or plan.masks != (None,)
@@ -96,7 +109,8 @@ class StateWorkspaceSdpaBackend(SdpaPagedBackend):
     ) -> torch.Tensor:
         plan = ctx.plan
         if (
-            not isinstance(plan, _StateWorkspacePlan)
+            _pack_state_kv is None
+            or not isinstance(plan, _StateWorkspacePlan)
             or ctx.mode.is_idle()
             or layer.causal
             or q.shape != (1, 32, 128)

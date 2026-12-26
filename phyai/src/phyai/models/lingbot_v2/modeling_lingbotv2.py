@@ -8,10 +8,10 @@ from collections.abc import Iterable
 
 import torch
 from torch import nn
-from phyai_kernel.triton.lingbot_norm import lingbot_adarmsnorm
 
 import phyai.parallel as P
 from phyai.layers.activation import SiLU
+from phyai.layers.layer_norm import WeightedAdaRMSNorm
 from phyai.layers.mlp import DenseMLP
 from phyai.kernel.call import CallSite
 from phyai.layers.quant import Bf16Spec
@@ -345,6 +345,7 @@ class LingBotV2AdaRMSNorm(nn.Module):
     ) -> None:
         super().__init__()
         self.variance_epsilon = eps
+        self._norm = WeightedAdaRMSNorm(eps=eps)
         self.weight = nn.Parameter(
             torch.ones(hidden_size, dtype=params_dtype, device=device),
             requires_grad=False,
@@ -398,9 +399,7 @@ class LingBotV2AdaRMSNorm(nn.Module):
             gamma, beta = self.compute_modulation(cond)
         else:
             gamma, beta = modulation
-        return lingbot_adarmsnorm(
-            hidden_states, self.weight, gamma, beta, eps=self.variance_epsilon
-        )
+        return self._norm(hidden_states, self.weight, gamma, beta)
 
 
 class LingBotV2TokenMoE(nn.Module):
