@@ -104,7 +104,7 @@ def _resize_sample_frames(
     pad_h, pad_w = target_h - crop_h, target_w - crop_w
     if pad_h or pad_w:
         mode = "edge" if pad_h >= crop_h or pad_w >= crop_w else "reflect"
-        frames = image_transforms.pad(frames, [0, 0, pad_w, pad_h], padding_mode=mode)
+        frames = image_transforms.pad(frames, [0, pad_w, 0, pad_h], padding_mode=mode)
     return frames, (crop_h, crop_w)
 
 
