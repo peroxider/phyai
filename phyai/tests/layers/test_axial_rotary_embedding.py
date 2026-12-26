@@ -4,12 +4,12 @@ import torch
 from phyai.layers.axial_rotary_embedding import AxialRotaryEmbedding
 from phyai.layers.layer_norm import LayerNorm
 from phyai.layers.rotary_embedding import apply_rope
-from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_axial_rope_matches_complex_rotation(dtype):
-    device = torch.device("cuda")
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_axial_rope_matches_complex_rotation(dtype, device):
+    device = torch.device(device)
     dims = (16, 56, 56)
     rope = AxialRotaryEmbedding(dims, device=device)
     positions = torch.tensor([[0, -4, -3], [1, -0.5, 2], [8193, 4, 3]], device=device)
@@ -93,6 +93,8 @@ def test_precomputed_rope_batched_broadcast_and_mixed_dtype(interleave):
     cos = torch.randn(2, 1, 72, device="cuda")
     sin = torch.randn(1, 5, 72, device="cuda")
     expected = apply_rope(q.float(), k.float(), cos, sin, interleave=interleave)
+    from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
+
     actual = apply_rope_precomputed(q, k, cos, sin, interleave)
     for source, reference, output in zip((q, k), expected, actual):
         torch.testing.assert_close(output, reference.to(source.dtype), atol=0, rtol=0)
@@ -137,6 +139,8 @@ def test_precomputed_rope_empty_tokens():
     q = torch.empty(2, 0, 3, 72, device="cuda", dtype=torch.bfloat16)
     k = torch.empty(2, 0, 1, 72, device="cuda", dtype=torch.bfloat16)
     phases = torch.empty(0, 72, device="cuda")
+    from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
+
     actual = apply_rope_precomputed(q, k, phases, phases)
     assert actual[0].shape == q.shape
     assert actual[1].shape == k.shape

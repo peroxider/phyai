@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import torch
 from torch import nn
-from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
 
 from phyai.layers.rotary_embedding import (
     ROPE_INV_FREQ_FNS,
@@ -81,6 +80,8 @@ class AxialRotaryEmbedding(nn.Module):
             value.dtype in (torch.float16, torch.bfloat16, torch.float32)
             for value in (q, k, cos, sin)
         ):
+            from phyai_kernel.triton.rotary_embedding import apply_rope_precomputed
+
             return apply_rope_precomputed(q, k, cos, sin, interleave=True)
         rotated_q, rotated_k = apply_rope(
             q.float(), k.float(), cos, sin, interleave=True
