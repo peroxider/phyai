@@ -50,6 +50,7 @@ from phyai.runtime.tensor_dump import (
     load_pass,
     register_tensor_dumper,
 )
+from phyai.runtime.versions import runtime_versions
 
 
 __all__ = [
@@ -76,4 +77,5 @@ __all__ = [
     "load_filter_fn",
     "load_pass",
     "register_tensor_dumper",
+    "runtime_versions",
 ]

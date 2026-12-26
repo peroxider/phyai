@@ -10,8 +10,10 @@ from dataclasses import replace
 import torch
 
 from phyai.device import supports_graph
+from phyai.kernel.device import probe_device
 from phyai.utils import get_logger
 from phyai.utils.profile import event_scope
+from phyai.runtime import runtime_versions
 from phyai.runtime.model_runner import ModelRunner
 from phyai.layers.attention.nocache.base import AttnCtx
 from phyai.models.cosmos3.modeling_cosmos3 import (
@@ -62,6 +64,7 @@ class Cosmos3T2VRunner(ModelRunner):
         self._rope_cache: RoPECache = {}
         self._embedding_times: torch.Tensor | None = None
         self._time_embeddings: torch.Tensor | None = None
+        self._runtime_versions: dict[str, str | None] | None = None
         self.graph_bucket: dict[str, Any] | None = None
         self._condition_cache: OrderedDict[tuple, tuple[Cosmos3Condition, int]] = (
             OrderedDict()
@@ -120,9 +123,14 @@ class Cosmos3T2VRunner(ModelRunner):
         self.invalidate_cache()
 
     def execution_receipt(self, cfg_size: int) -> dict[str, object]:
-        """Report the mesh used by the model, including eager graph fallback."""
+        """Report the mesh and runtime stack, including eager graph fallback."""
+        profile = probe_device(self.device)
+        if self._runtime_versions is None:
+            self._runtime_versions = runtime_versions(self.device)
         return {
             "graph_bucket": self.graph_bucket,
+            "profile": {"vendor": profile.vendor, "arch": profile.arch},
+            "runtime_versions": dict(self._runtime_versions),
             "parallel": {
                 "tp": self.transformer.tp_size,
                 "cp": self.transformer.cp_size,
