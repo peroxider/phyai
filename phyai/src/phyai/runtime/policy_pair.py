@@ -65,7 +65,8 @@ class PolicyPairGate:
         self._pair = pair
         self._last.clear()
 
-    def claim(self, command: PolicyCommand, loaded_version: int) -> None:
+    def validate(self, command: PolicyCommand, loaded_version: int) -> None:
+        """Check readiness without consuming a sequence before rank agreement."""
         if (
             not isinstance(command, PolicyCommand)
             or command.pair != self._pair
@@ -74,5 +75,8 @@ class PolicyPairGate:
             raise RuntimeError("Command requires an active committed policy pair")
         if self._last.get(command.group, -1) >= command.sequence:
             raise RuntimeError("Duplicate or out-of-order policy command")
+
+    def claim(self, command: PolicyCommand, loaded_version: int) -> None:
+        self.validate(command, loaded_version)
         # Keep the fence even if inference fails or the caller times out.
         self._last[command.group] = command.sequence
