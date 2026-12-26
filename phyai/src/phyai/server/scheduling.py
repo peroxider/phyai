@@ -6,11 +6,16 @@ import math
 import threading
 from concurrent.futures import Future, InvalidStateError
 from dataclasses import dataclass
+from itertools import chain
 from time import monotonic
 from typing import Any, Hashable, Protocol, Sequence
 
 from phyai.server.executor import ReplicaExecutor
 from phyai.server.lifecycle import EngineUnavailableError, scheduled_dispatch
+
+
+class InsufficientBudgetError(TimeoutError):
+    """The request cannot start with the requested execution time remaining."""
 
 
 class BatchAdapter(Protocol):
@@ -26,16 +31,23 @@ class DispatchInfo:
     replica_id: int
     batch_size: int
     queue_s: float
+    assigned_at: float | None = None
 
 
 class ScheduledFuture(Future):
     """A scheduled request has no assignment until a replica takes it."""
 
     _dispatch: DispatchInfo | None = None
+    _started_at: float | None = None
 
     @property
     def dispatch(self) -> DispatchInfo | None:
         return self._dispatch
+
+    @property
+    def started_at(self) -> float | None:
+        """Parent monotonic time at the final inference or rank fan-out check."""
+        return self._started_at
 
 
 @dataclass(frozen=True)
@@ -47,8 +59,12 @@ class SchedulingConfig:
     reserved_deadline_slots: int = 0
     # When set, separate deadline traffic from non-preemptible offline steps.
     deadline_replicas: tuple[int, ...] = ()
+    # Let a full offline batch run while the oldest shape is still filling.
+    prefer_full_batches: bool = False
 
     def __post_init__(self):
+        if type(self.prefer_full_batches) is not bool:
+            raise ValueError("prefer_full_batches must be a bool")
         if any(
             type(n) is not int or n < 1 for n in (self.max_batch_size, self.max_pending)
         ):
@@ -74,13 +90,20 @@ class _Work:
     key: Hashable | None
     priority: int
     deadline: float
+    expires_at: float
     replica_id: int | None
     arrival: float
     future: ScheduledFuture
 
     def deliver(self, value=None, *, error=None):
         try:
-            if monotonic() >= self.deadline:
+            if self.expires_at < self.deadline and monotonic() >= self.expires_at:
+                self.future.set_exception(
+                    InsufficientBudgetError(
+                        "Execution budget exhausted before dispatch"
+                    )
+                )
+            elif monotonic() >= self.deadline:
                 self.future.set_exception(TimeoutError("Inference deadline expired"))
             elif error is not None:
                 self.future.set_exception(error)
@@ -115,9 +138,24 @@ class RequestScheduler:
             raise ValueError(
                 "Deadline replicas must be a proper subset of the replicas"
             )
-        self._condition = threading.Condition()
-        self._pending: list[_Work] = []
-        self._active: set[_Work] = set()
+        # Capacity is global. Workers only wake for their own traffic class
+        # when deadline replicas are isolated.
+        self._lock = threading.RLock()
+        self._offline_ready = threading.Condition(self._lock)
+        self._online_ready = (
+            threading.Condition(self._lock)
+            if self._deadline_ids
+            else self._offline_ready
+        )
+        self._timer = threading.Condition(self._lock)
+        # The dispatch check runs under an executor lock. Taking _lock
+        # there would invert the lock order used by _take to inspect health.
+        self._start_lock = threading.Lock()
+        self._offline: dict[Future, _Work] = {}
+        self._online: dict[Future, _Work] = {}
+        self._deadlines: dict[Future, _Work] = {}
+        # A lower bound. Cancellation and dispatch can only move expiry later.
+        self._next_expiry = math.inf
         self._closed = False
         self._threads = [
             threading.Thread(
@@ -140,6 +178,7 @@ class RequestScheduler:
         *,
         priority: int = 0,
         deadline: float | None = None,
+        min_execution_s: float = 0.0,
         replica_id: int | None = None,
     ) -> ScheduledFuture:
         future = ScheduledFuture()
@@ -148,6 +187,15 @@ class RequestScheduler:
                 deadline is not None and not math.isfinite(deadline)
             ):
                 raise ValueError("Expected integer priority and finite deadline")
+            if (
+                type(min_execution_s) not in (float, int)
+                or not math.isfinite(min_execution_s)
+                or min_execution_s < 0
+                or (min_execution_s and deadline is None)
+            ):
+                raise ValueError(
+                    "Expected a nonnegative finite execution budget and a deadline for positive budgets"
+                )
             if replica_id is not None:
                 if type(replica_id) is not int or replica_id not in self._replica_ids:
                     raise ValueError(f"Unknown replica {replica_id}")
@@ -155,8 +203,7 @@ class RequestScheduler:
                     deadline is not None
                 ):
                     raise ValueError("Replica affinity conflicts with deadline routing")
-            if deadline is not None and deadline <= monotonic():
-                raise TimeoutError("Inference deadline expired")
+            start_by = math.inf if deadline is None else deadline - min_execution_s
             key = None
             if (
                 deadline is None
@@ -169,63 +216,114 @@ class RequestScheduler:
                 key,
                 priority,
                 math.inf if deadline is None else deadline,
+                start_by,
                 replica_id,
                 monotonic(),
                 future,
             )
-            with self._condition:
+            with self._lock:
+                if deadline is not None:
+                    now = monotonic()
+                    if deadline <= now:
+                        raise TimeoutError("Inference deadline expired")
+                    if start_by <= now:
+                        raise InsufficientBudgetError(
+                            "Execution budget exhausted before admission"
+                        )
                 if self._closed:
                     raise EngineUnavailableError("Request scheduler closed")
-                if len(self._pending) >= self.config.max_pending:
+                if len(self._offline) + len(self._online) >= self.config.max_pending:
                     raise EngineUnavailableError("Request queue full")
-                if deadline is None and self.config.reserved_deadline_slots:
-                    offline_limit = (
-                        self.config.max_pending - self.config.reserved_deadline_slots
-                    )
+                if deadline is None:
                     if (
-                        sum(math.isinf(w.deadline) for w in self._pending)
-                        >= offline_limit
+                        len(self._offline)
+                        >= self.config.max_pending - self.config.reserved_deadline_slots
                     ):
                         raise EngineUnavailableError("Offline request queue full")
-                self._pending.append(work)
-                future.add_done_callback(self._notify)
-                self._condition.notify_all()
+                    self._offline[future] = work
+                    future.add_done_callback(self._offline_done)
+                    self._offline_ready.notify_all()
+                else:
+                    self._online[future] = work
+                    self._deadlines[future] = work
+                    future.add_done_callback(self._online_done)
+                    self._online_ready.notify_all()
+                    if start_by < self._next_expiry:
+                        self._next_expiry = start_by
+                        self._timer.notify()
         except Exception as error:
             future.set_exception(error)
         return future
 
-    def _notify(self, future: Future):
-        with self._condition:
-            if future.cancelled():
-                self._pending[:] = [w for w in self._pending if w.future is not future]
+    def _offline_done(self, future: Future):
+        if future.cancelled():
+            with self._lock:
+                if self._offline.pop(future, None) is not None:
+                    self._offline_ready.notify_all()
                 future.set_running_or_notify_cancel()
-            self._condition.notify_all()
+
+    def _online_done(self, future: Future):
+        with self._lock:
+            self._deadlines.pop(future, None)
+            if self._closed and not self._deadlines:
+                self._timer.notify()
+            if future.cancelled():
+                if self._online.pop(future, None) is not None:
+                    self._online_ready.notify_all()
+                future.set_running_or_notify_cancel()
 
     def _expire(self):
-        while True:
-            with self._condition:
-                outstanding = [
-                    w
-                    for w in (*self._pending, *self._active)
-                    if math.isfinite(w.deadline) and not w.future.done()
-                ]
-                if self._closed and not outstanding:
-                    return
-                now = monotonic()
-                expired = [w for w in outstanding if w.deadline <= now]
-                if not expired:
-                    wake = min((w.deadline for w in outstanding), default=math.inf)
-                    self._condition.wait(
-                        None
-                        if math.isinf(wake)
-                        else min(wake - now, threading.TIMEOUT_MAX)
-                    )
-                    continue
-                self._pending[:] = [w for w in self._pending if w.deadline > now]
+        # Drop all references to request payloads before the next timer wait.
+        while self._expire_once():
+            pass
+
+    def _expire_once(self) -> bool:
+        with self._timer:
+            if self._closed and not self._deadlines:
+                return False
+            now = monotonic()
+            wake = self._next_expiry
+            if wake > now:
+                self._timer.wait(
+                    None if math.isinf(wake) else min(wake - now, threading.TIMEOUT_MAX)
+                )
+                return True
+            expired = []
+            self._next_expiry = math.inf
+            with self._start_lock:
+                for work in self._deadlines.values():
+                    if work.expires_at <= now:
+                        expired.append(work)
+                    elif work.expires_at < self._next_expiry:
+                        self._next_expiry = work.expires_at
             for work in expired:
-                work.deliver()
-            # The next wait can be unbounded. Release the last expired payload.
-            del work
+                self._online.pop(work.future, None)
+                del self._deadlines[work.future]
+        for work in expired:
+            work.deliver()
+        return True
+
+    def _full_batch(self, candidates: list[_Work], priority: int) -> list[_Work]:
+        """Pick the oldest full group at this priority, preserving row order."""
+        limit = self.config.max_batch_size
+        if not self.config.prefer_full_batches or len(candidates) <= limit:
+            return []
+        groups: dict[Hashable, list[_Work]] = {}
+        for work in candidates:
+            if (
+                work.priority != priority
+                or work.key is None
+                or not math.isinf(work.deadline)
+            ):
+                continue
+            try:
+                group = groups.setdefault(work.key, [])
+            except TypeError:
+                # Legacy adapters may provide equality-only keys.
+                continue
+            if len(group) < limit:
+                group.append(work)
+        return next((group for group in groups.values() if len(group) == limit), [])
 
     def _take(self, executor: ReplicaExecutor) -> list[_Work]:
         deadline_only = executor.replica_id in self._deadline_ids
@@ -234,32 +332,32 @@ class RequestScheduler:
             for other in self.executors
             if (other.replica_id in self._deadline_ids) == deadline_only
         ]
-        with self._condition:
+        ready = self._online_ready if deadline_only else self._offline_ready
+        queues = (self._online, self._offline)
+        if self._deadline_ids:
+            queues = (self._online,) if deadline_only else (self._offline,)
+        with ready:
             while not self._closed:
                 now = monotonic()
                 candidates = [
                     w
-                    for w in self._pending
+                    for queue in queues
+                    for w in queue.values()
                     if w.replica_id in (None, executor.replica_id)
-                    and (
-                        not self._deadline_ids
-                        or math.isfinite(w.deadline) == deadline_only
-                    )
                     and not w.future.done()
-                    and w.deadline > now
+                    and w.expires_at > now
                 ]
-                if not executor.healthy and any(e.healthy for e in peers):
+                healthy = bool(candidates) and executor.healthy
+                if candidates and not healthy and any(e.healthy for e in peers):
                     candidates = [w for w in candidates if w.replica_id is not None]
                 if not candidates:
-                    self._condition.wait()
+                    ready.wait()
                     continue
-                first = min(candidates, key=lambda w: (-w.priority, w.deadline))
+                first = min(
+                    candidates, key=lambda w: (-w.priority, w.expires_at, w.deadline)
+                )
                 batch = [first]
-                if (
-                    executor.healthy
-                    and first.key is not None
-                    and math.isinf(first.deadline)
-                ):
+                if healthy and first.key is not None and math.isinf(first.deadline):
                     batch = [
                         w
                         for w in candidates
@@ -269,35 +367,62 @@ class RequestScheduler:
                     ][: self.config.max_batch_size]
                     delay = first.arrival + self.config.batch_wait_s - now
                     if len(batch) < self.config.max_batch_size and delay > 0:
-                        del first, batch, candidates
-                        self._condition.wait(min(delay, threading.TIMEOUT_MAX))
-                        continue
+                        batch = self._full_batch(candidates, first.priority)
+                        if not batch:
+                            del first, batch, candidates
+                            ready.wait(min(delay, threading.TIMEOUT_MAX))
+                            continue
                 taken = monotonic()
                 for work in batch:
                     work.future._dispatch = DispatchInfo(
-                        executor.replica_id, len(batch), taken - work.arrival
+                        executor.replica_id, len(batch), taken - work.arrival, taken
                     )
-                self._active.update(batch)
-                self._pending[:] = [w for w in self._pending if w not in self._active]
+                    queue = self._offline if math.isinf(work.deadline) else self._online
+                    del queue[work.future]
                 return batch
         return []
+
+    def _start(self, work: _Work) -> bool:
+        if work.expires_at == work.deadline:
+            now = monotonic()
+            if work.future.done() or now >= work.deadline:
+                return False
+            work.future._started_at = now
+            return True
+        with self._start_lock:
+            now = monotonic()
+            if work.future.done() or now >= work.expires_at:
+                return False
+            # Once admitted at the model or rank fan-out boundary, allow the
+            # full remaining time. The expiry thread may wake early and recheck.
+            work.expires_at = work.deadline
+            work.future._started_at = now
+            return True
+
+    @staticmethod
+    def _start_batch(batch: list[_Work]) -> bool:
+        now = monotonic()
+        ready = False
+        for work in batch:
+            if not work.future.done():
+                work.future._started_at = now
+                ready = True
+        return ready
 
     def _execute(self, executor: ReplicaExecutor, batch: list[_Work]) -> None:
         if not executor.healthy:
             raise EngineUnavailableError(f"Replica {executor.replica_id} unavailable")
         if len(batch) == 1:
             work = batch[0]
-            if work.future.done() or monotonic() >= work.deadline:
+            if work.future.done() or monotonic() >= work.expires_at:
                 work.deliver()
                 return
-            with scheduled_dispatch(
-                lambda: not work.future.done() and monotonic() < work.deadline
-            ):
+            with scheduled_dispatch(lambda: self._start(work)):
                 results = [executor.step(work.request)]
         else:
             assert self.adapter is not None
             merged = self.adapter.merge([w.request for w in batch])
-            with scheduled_dispatch(lambda: any(not w.future.done() for w in batch)):
+            with scheduled_dispatch(lambda: self._start_batch(batch)):
                 output = executor.step(merged)
             results = self.adapter.split(output, len(batch))
             if len(results) != len(batch):
@@ -313,17 +438,24 @@ class RequestScheduler:
                 for work in batch:
                     work.deliver(error=error)
                 del work
+                # A failed replica may change which peers can take queued work.
+                with self._lock:
+                    if self._offline:
+                        self._offline_ready.notify_all()
+                    if self._online:
+                        self._online_ready.notify_all()
             finally:
-                with self._condition:
-                    self._active.difference_update(batch)
-                    self._condition.notify_all()
                 del batch
 
     def close(self):
-        with self._condition:
+        with self._lock:
             self._closed = True
-            pending, self._pending = self._pending, []
-            self._condition.notify_all()
+            pending = list(chain(self._online.values(), self._offline.values()))
+            self._offline.clear()
+            self._online.clear()
+            self._offline_ready.notify_all()
+            self._online_ready.notify_all()
+            self._timer.notify()
         for work in pending:
             work.future.cancel()
         for thread in self._threads:
