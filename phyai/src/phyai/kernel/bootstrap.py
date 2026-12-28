@@ -27,6 +27,12 @@ def get_kernel_selector() -> Selector:
     return _selector
 
 
+def get_installed_kernel_selector() -> Selector | None:
+    """Return the installed selector without building a default one."""
+
+    return _selector
+
+
 @contextmanager
 def kernel_selector_scope(
     selector: Selector | None = None,
@@ -98,11 +104,15 @@ def initialize_kernel_system(
         benchmark=benchmark,
         autotune_cache=config.autotune_cache,
     )
+    from phyai.kernel.quantization import validate_policy_quantization
+
+    validate_policy_quantization(selector)
     set_kernel_selector(selector)
     return selector
 
 
 __all__ = [
+    "get_installed_kernel_selector",
     "get_kernel_selector",
     "initialize_kernel_system",
     "kernel_selector_scope",

@@ -54,6 +54,7 @@ _TORCH_NPU_PROBES = {
     "torch_npu_rotary_mul": "npu_rotary_mul",
     "torch_npu_gemma_rms_norm": "npu_gemma_rms_norm",
     "torch_npu_add_rms_norm_v2": "npu_add_rms_norm_v2",
+    "torch_npu_dynamic_quant": "npu_dynamic_quant",
 }
 
 _probes: dict[str, bool] = {}

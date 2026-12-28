@@ -201,6 +201,7 @@ def test_libraries_and_id_patterns_are_derived_from_the_rows(catalog):
         "torch_npu_rotary_mul",
         "torch_npu_gemma_rms_norm",
         "torch_npu_add_rms_norm_v2",
+        "torch_npu_dynamic_quant",
         "phyai_kernel",
         "triton",
         "fla",
@@ -212,6 +213,8 @@ def test_libraries_and_id_patterns_are_derived_from_the_rows(catalog):
         "flashinfer",
         "humming",
         "phyai_kernel",
+        "torch_npu",
+        "torch_npu_dynamic_quant",
         "triton",
     }
     assert catalog.libraries("attention_gdn") == {

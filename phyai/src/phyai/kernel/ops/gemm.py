@@ -77,6 +77,12 @@ TORCH_FP8_BLOCK = all_of(
 )
 
 
+def _ascend_fp8_per_channel(facts, params):
+    from phyai.layers.linear.backends.ascend import gemm_fp8_per_channel
+
+    return gemm_fp8_per_channel
+
+
 def _flashinfer_bf16(facts, params):
     from functools import partial
 
@@ -293,6 +299,29 @@ def register(catalog: Catalog) -> None:
     catalog.register_op(GEMM)
 
     rows = (
+        # Ascend 950 dense W8A8 E4M3: npu_dynamic_quant + torch._scaled_mm.
+        Impl(
+            kernel_id="ascend.gemm.fp8_per_channel",
+            op="gemm",
+            priority=Priority.SPECIALIZED,
+            when=all_of(
+                quant.format == "fp8_e4m3",
+                quant.layout.is_none(),
+                quant.granularity == "per_channel",
+                device.vendor == "ascend",
+                device.arch.in_({"ascend950", "ascend950dt", "ascend950pr"}),
+                lib.has("torch_npu"),
+                lib.has("torch_npu_dynamic_quant"),
+                dtype.input == "bf16",
+                dtype.weight == "fp8_e4m3",
+                dtype.output == "bf16",
+            ),
+            prepare=_ascend_fp8_per_channel,
+            metadata={
+                "package": "torch_npu",
+                "note": "npu_dynamic_quant + torch._scaled_mm",
+            },
+        ),
         # FlashInfer.
         Impl(
             kernel_id="flashinfer.gemm.bf16",
