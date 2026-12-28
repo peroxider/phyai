@@ -540,6 +540,18 @@ class EngineCore:
         """Last fully committed in-memory weight version."""
         return self._version
 
+    @property
+    def quantization_profile(self) -> dict[str, Any]:
+        """Describe the immutable quantization execution configuration."""
+        from phyai.kernel.quantization import quantization_profile
+
+        return quantization_profile(self.kernel_selector)
+
+    @property
+    def quantization_profile_digest(self) -> str:
+        """Return the content digest of :attr:`quantization_profile`."""
+        return str(self.quantization_profile["digest"])
+
     def accept_policy_pair(self, pair: PolicyPair) -> None:
         """Install a coordinator publication only while local weights are stable."""
         with self._weight_update_lock:
@@ -848,6 +860,24 @@ class Engine:
                 "weight versions require an inline or single external core."
             )
         return self._core.version
+
+    @property
+    def quantization_profile(self) -> dict[str, Any]:
+        """Return the quantization execution profile of the local core."""
+        if self._core is None:
+            raise EngineUnavailableError(
+                "quantization profiles require an inline or single external core."
+            )
+        return self._core.quantization_profile
+
+    @property
+    def quantization_profile_digest(self) -> str:
+        """Return the content digest of :attr:`quantization_profile`."""
+        if self._core is None:
+            raise EngineUnavailableError(
+                "quantization profiles require an inline or single external core."
+            )
+        return self._core.quantization_profile_digest
 
     def accept_policy_pair(self, pair: PolicyPair) -> None:
         """Consume an external publication on an inline or external core."""
