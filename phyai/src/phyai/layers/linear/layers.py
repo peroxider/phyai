@@ -160,6 +160,10 @@ class LinearBase(nn.Module):
         raise under ``strict=True`` and the spec's
         :meth:`process_after_loading` handles any shape fixup.
         """
+        if getattr(layer.spec, "loads_scales_from_checkpoint", True) is False:
+            # Online quantization derives scales from the dense source weight;
+            # a checkpoint-provided scale would be stale and must not overwrite it.
+            return
         for name in ("weight_scale", "input_scale", "weight_global_scale"):
             p = getattr(layer, name, None)
             if isinstance(p, nn.Parameter):

@@ -33,7 +33,13 @@ from phyai.layers.linear.layers import (
     RowParallelLinear,
     resolve_linear_kernel,
 )
-from phyai.layers.linear.spec import ActivationView, Bf16Spec, Fp8Spec, Nvfp4Spec
+from phyai.layers.linear.spec import (
+    ActivationView,
+    Bf16Spec,
+    Fp8OnlineSpec,
+    Fp8Spec,
+    Nvfp4Spec,
+)
 from phyai.layers.quant import AllocationRequest, WeightSpec
 
 
@@ -49,6 +55,7 @@ __all__ = [
     # specs
     "Bf16Spec",
     "Fp8Spec",
+    "Fp8OnlineSpec",
     "Nvfp4Spec",
     "ActivationView",
     "AllocationRequest",
