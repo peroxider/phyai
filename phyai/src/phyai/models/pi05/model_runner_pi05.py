@@ -36,6 +36,7 @@ from phyai.models.pi05.modeling_pi05 import (
     value_from_suffix,
 )
 from phyai.runtime.cuda_graph_manager import CudaGraph
+from phyai.parallel.state import graph_capture
 
 logger = get_logger(__name__)
 
@@ -45,6 +46,24 @@ def _inference_graph(device: torch.device, *kernels: str) -> CudaGraph:
         use_warmup_stream=policy_requests_sm110(*kernels)
         and supports_sm110_stream(device)
     )
+
+
+def _prewarm_capture_mode(
+    device: torch.device,
+    fn,
+    example: dict[str, torch.Tensor],
+) -> None:
+    """Run one capture-mode eager pass before ACL graph capture.
+
+    Some Ascend normalization kernels lazily create constant helper tensors
+    on their first call. If that first call happens inside graph capture,
+    the helper's storage belongs to the capture pool and replay reads
+    invalid data. This pass populates those capture-mode caches on the
+    normal stream; the capture that follows reuses them.
+    """
+    with torch.no_grad(), graph_capture():
+        fn(**example)
+    get_device_backend(device).module.synchronize(device)
 
 
 def _ar_attn_proto(stack_layers) -> PagedAttention:
@@ -162,6 +181,7 @@ class PI05VisionRunner(ModelRunner):
                 device=self.device,
             ),
         }
+        _prewarm_capture_mode(self.device, self._fwd, example)
         self.graph = _inference_graph(self.device, SM110_GEMM, THOR_PROJECTION)
         self.graph.capture(self._fwd, example)
 
@@ -172,6 +192,16 @@ class PI05VisionRunner(ModelRunner):
         if self.graph is not None:
             return self.graph.replay({"pixel_values": batch.pixel_values})
         return self.vision_tower(batch.pixel_values)
+
+    def recapture_after_weight_update(self) -> bool:
+        """Rebuild the captured vision graph after a weight update."""
+        if self.graph is None:
+            return False
+        get_device_backend(self.device).module.synchronize(self.device)
+        self.graph.reset()
+        self.graph = None
+        self.setup()
+        return self.graph is not None
 
 
 # ============================================================================ #
@@ -255,6 +285,7 @@ class PI05LLMRunner(ModelRunner):
         # per inference); ``n_per_sample`` here is the *largest* bucket and
         # sizes the wrapper's static buffers.
         self.graphs: dict[int, CudaGraph] = {}
+        self._captured_buckets: tuple[int, ...] = ()
 
     # ------------------------------------------------------------------ #
     # Setup                                                              #
@@ -284,6 +315,7 @@ class PI05LLMRunner(ModelRunner):
             raise ValueError(
                 f"n_per_sample buckets {buckets} must be in (0, {self.n_per_sample}]."
             )
+        self._captured_buckets = tuple(buckets)
         logger.info(
             "Entering PI05LLMRunner.setup: capturing %d prefix-forward CUDA "
             "graph(s) at B*n_per_sample in %s (hidden_size=%d).",
@@ -301,6 +333,17 @@ class PI05LLMRunner(ModelRunner):
                 self._capture_plan, self._capture_seed_metadata(n_ps)
             )
             self.graphs[n_ps] = self._capture_graph(n_ps)
+
+    def recapture_after_weight_update(self) -> bool:
+        """Rebuild every captured prefix graph after a weight update."""
+        if not self.graphs:
+            return False
+        get_device_backend(self.device).module.synchronize(self.device)
+        for graph in self.graphs.values():
+            graph.reset()
+        self.graphs.clear()
+        self.setup(list(self._captured_buckets))
+        return bool(self.graphs)
 
     def _capture_seed_metadata(self, n_per_sample: int) -> PagedAttnMetadata:
         # Per-sample padded q layout for this bucket — fixed across all
@@ -357,6 +400,7 @@ class PI05LLMRunner(ModelRunner):
             "position_ids": torch.zeros(n, dtype=torch.int32, device=self.device),
             "write_indices": torch.zeros(n, dtype=torch.int64, device=self.device),
         }
+        _prewarm_capture_mode(self.device, self._fwd, example)
         graph = _inference_graph(self.device, SM110_GEMM, THOR_PROJECTION)
         graph.capture(self._fwd, example)
         return graph
@@ -676,8 +720,8 @@ class PI05ExpertRunner(ModelRunner):
     def recapture_after_weight_update(self) -> bool:
         """Rebuild expert graphs after their trainable weights change.
 
-        Vision and language-prefix graphs remain valid when an update changes
-        only the action expert and action/time heads.
+        The scheduler also rebuilds the vision and language-prefix graphs
+        because a full actor update changes those weights as well.
         """
         had_inference_graph = self.graph is not None
         had_rollout_graph = self.rollout_graph is not None
@@ -750,6 +794,7 @@ class PI05ExpertRunner(ModelRunner):
                 device=self.device,
             ),
         }
+        _prewarm_capture_mode(self.device, self._fwd_loop, example)
         self.graph = _inference_graph(self.device, SM110_GEMM)
         self.graph.capture(self._fwd_loop, example)
 
@@ -778,6 +823,7 @@ class PI05ExpertRunner(ModelRunner):
                 device=self.device,
             ),
         }
+        _prewarm_capture_mode(self.device, self._fwd_rollout_loop, example)
         self.rollout_graph = CudaGraph()
         self.rollout_graph.capture(self._fwd_rollout_loop, example)
 

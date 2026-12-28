@@ -374,9 +374,21 @@ class PI05Scheduler(Scheduler):
             dt=-1.0 / num_steps,
             num_steps=num_steps,
         )
+        recaptured = []
+        if self.vision_runner.recapture_after_weight_update():
+            recaptured.append("vision")
+        if self.llm_runner.recapture_after_weight_update():
+            recaptured.append("prefix")
         if self.expert_runner.recapture_after_weight_update():
+            recaptured.append("expert")
+        if recaptured:
+            # Captured runners were rebuilt with seed attention metadata. The
+            # next request must replay its real layout instead of trusting the
+            # pre-update cache key.
+            self._last_layout_key = None
             logger.info(
-                "Recaptured PI05 expert CUDA graph after hot weight update.",
+                "Recaptured PI05 %s graph(s) after hot weight update.",
+                ", ".join(recaptured),
             )
 
     # ------------------------------------------------------------------ #
