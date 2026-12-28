@@ -40,10 +40,13 @@ python scripts/check_ascend_cosmos3.py --device cpu --run-id "$run_id" \
   --reference "$report_dir/cosmos3.safetensors" --output "$report_dir/cosmos3-cpu.json"
 python scripts/check_ascend_staged.py --device cpu --run-id "$run_id" \
   --output "$report_dir/staged-cpu.json"
+python scripts/check_ascend_fp8.py --device cpu --run-id "$run_id" \
+  --output "$report_dir/fp8-cpu.json"
 if [[ "$target" == cpu ]]; then
   python -m pytest --noconftest --import-mode=prepend -q \
     phyai/tests/kernel/test_{arch,ascend,catalog,library,selector}.py \
-    phyai/tests/parallel/test_collectives.py phyai/tests/parallel/test_dist.py phyai/tests/parallel/test_sequence.py phyai/tests/server/test_cosmos_cfg_validation.py phyai/tests/utils/test_device.py phyai/tests/runtime/test_noise.py phyai/tests/runtime/test_policy_pair.py phyai/tests/runtime/test_versions.py phyai/tests/test_engine_updates.py phyai/tests/server/test_scheduling.py
+    phyai/tests/parallel/test_collectives.py phyai/tests/parallel/test_dist.py phyai/tests/parallel/test_sequence.py phyai/tests/server/test_cosmos_cfg_validation.py phyai/tests/utils/test_device.py phyai/tests/runtime/test_noise.py phyai/tests/runtime/test_policy_pair.py phyai/tests/runtime/test_versions.py phyai/tests/test_engine_updates.py phyai/tests/server/test_scheduling.py \
+    phyai/tests/layers/linear/test_fp8_online.py
   python scripts/check_ascend.py --device cpu --run-id "$run_id" --output "$report_dir/kernels.json"
   torchrun --standalone --nproc-per-node=2 scripts/check_ascend_sequence.py --device cpu \
     --run-id "$run_id" --output "$report_dir/sequence-2.json"
@@ -56,6 +59,8 @@ else
     --reference "$report_dir/cosmos3.safetensors" --output "$report_dir/cosmos3-npu.json"
   run_npu_check staged-npu python scripts/check_ascend_staged.py --device npu --run-id "$run_id" \
     --output "$report_dir/staged-npu.json"
+  run_npu_check fp8-npu python scripts/check_ascend_fp8.py --device npu --run-id "$run_id" \
+    --output "$report_dir/fp8-npu.json"
   # Shared hosts can block on reverse DNS during torchrun startup.
   run_npu_check sequence-2 python scripts/run_torch_distributed.py --standalone --nproc-per-node=2 \
     scripts/check_ascend_sequence.py --device npu --run-id "$run_id" --output "$report_dir/sequence-2.json"
