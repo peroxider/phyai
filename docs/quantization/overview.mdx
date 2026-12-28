@@ -128,6 +128,8 @@ input:
 
 A8 still accepts and returns BF16/FP16 tensors. Activations are quantized dynamically per token during each call. FP8 A8 requires NVIDIA SM89 or newer; the other combinations in the table require SM80 or newer when running in BF16. MXFP4 and FP8 E5M2 A8 currently require BF16 inputs and outputs. PTQ uses symmetric weight quantization, and A8 activations must use dynamic quantization.
 
+On Ascend 950, the per-channel `fp8_e4m3` weight plus dynamic `fp8_e4m3` input combination is supported for dense linear layers through `torch_npu.npu_dynamic_quant` and `torch._scaled_mm`. It requires BF16 inputs and outputs and `torch_npu==2.11.0.post4` (or a build that provides the FP8 dynamic quant op). Ascend 910/310, MoE GEMM, pre-quantized checkpoints, and FP8 combinations outside this row fail explicitly instead of falling back to BF16. Re-capture or refresh any graph that captured these layers after updating FP8 weights.
+
 After changing `quantization`, create a new Engine and reload the weights. Editing the YAML does not change the precision of an existing instance. If you omit the entire `quantization` section, the system uses the checkpoint and model's existing configuration. Load an already quantized checkpoint through its existing loading path.
 
 ## Customize execution kernels

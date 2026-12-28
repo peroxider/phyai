@@ -259,6 +259,8 @@ receipt = result["receipt"]
 
 `actions` 的形状为 `(4, action_chunk, raw_action_dim)`。重排或拆批时保留原 ID 和种子。回执中 `declared_versions` 来自调用方，请将示例值换成实际版本。`weight_version` 是本地热更新序号，初始为 0。回执还记录当前设备的 `profile`（厂商与规范化架构）以及并行网格，并在 `runtime_versions` 下保存实际运行时软件栈快照。`graph_bucket` 为 `None` 表示本次未用图执行。
 
+权重更新回执还带有 `quantization_profile`，即当前执行 profile 的摘要。只在 profile 相同的 engine 之间比较 shard manifest。训练路径仍校验 BF16 源权重，不传 `expected_shard`；FP8 目标会把派生的 scale 纳入回执布局和内容校验。
+
 默认使用 UniPC。构建引擎时可在 `Cosmos3PolicyArgs` 中设置 `precompute_unipc=True`，复用求解器系数和时间嵌入。仅需编码像素时可设置 `encode_video=True, decode_video=False`。训练回放使用 `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`，从返回值的 `forward_inputs` 读取联合终态和回放噪声。
 
 ## 测量四候选条件复用

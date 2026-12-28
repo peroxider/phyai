@@ -153,6 +153,10 @@ Each `weight_batch` maps HuggingFace parameter names to tensors. Every completed
 
 The RLinf BF16 integration uses the optional compatibility policy at `examples/configs/kernel_policies/pi05/rlinf_bf16.yaml`. Select it explicitly through the controller configuration or `PHYAI_KERNEL_CONFIG`; PI0.5 does not load this policy by default.
 
+For Ascend 950 rollouts, select a kernel policy that applies per-channel `fp8_e4m3` weights and dynamic `fp8_e4m3` activations to the attention and MLP projections, while excluding vision, action, time, and value heads. The path requires `torch_npu==2.11.0.post4` (or a build with `npu_dynamic_quant`), CANN 9.2.x (9.2.0 and 9.2.1 are validated with that build), and BF16 model precision. The controller still sends the original BF16 weights through `rollout.phyai.kernel_config` or `PHYAI_KERNEL_CONFIG`; quantization happens inside the engine update transaction, and no scale tensors are transferred.
+
+`engine.quantization_profile` reports the active scheme, device architecture, runtime versions, and selected GEMM row. Log its digest with each rollout group and reject groups that mix profiles. A fused projection must receive every leg in one transaction; a partial fused update is rejected. Frozen layers can be omitted and keep their existing FP8 weights and scales. Completed updates refresh weight-dependent state and recapture the rollout graph. If graph capture fails on the installed stack, set `RuntimeConfig(use_cuda_graph=False)` explicitly; the engine does not fall back to BF16.
+
 <Warning>
   Do not run inference after a partially applied update fails. `Engine` marks that instance unavailable because its parameters may contain a mixture of versions. Abort the transaction and recreate the engine.
 </Warning>

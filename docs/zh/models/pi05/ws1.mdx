@@ -153,6 +153,10 @@ rollout = engine.rollout_step(request)
 
 RLinf BF16 集成使用可选的兼容策略 `examples/configs/kernel_policies/pi05/rlinf_bf16.yaml`。应通过 controller 配置或 `PHYAI_KERNEL_CONFIG` 显式选择；PI0.5 默认不会自动加载该策略。
 
+在 Ascend 950 上做 rollout 时，选择一份 kernel policy，把注意力与 MLP 投影设为 per-channel `fp8_e4m3` 权重加动态 `fp8_e4m3` 激活，同时排除 vision、action、time 和 value head。该路径要求 `torch_npu==2.11.0.post4`（或提供 `npu_dynamic_quant` 的构建）、CANN 9.2.x（9.2.0 和 9.2.1 已在该构建上验证）和 BF16 模型精度。Controller 仍通过 `rollout.phyai.kernel_config` 或 `PHYAI_KERNEL_CONFIG` 发送原始 BF16 权重；量化在 engine 更新事务内完成，不传输 scale 张量。
+
+`engine.quantization_profile` 报告当前方案、设备架构、运行时版本和选中的 GEMM 行。请把它的摘要记录到每个 rollout 组，并拒绝混用 profile 的组。融合投影必须在一次事务中收齐所有 leg；只更新部分 leg 会被拒绝。冻结层可以省略，保留已有的 FP8 权重和 scale。更新完成后会刷新依赖权重的状态并重新捕获 rollout graph。如果当前软件栈无法捕获 graph，请显式设置 `RuntimeConfig(use_cuda_graph=False)`；engine 不会回退到 BF16。
+
 <Warning>
   部分权重写入后如果更新失败，不要继续用这个 `Engine` 推理。此时参数可能混合了两个版本，`Engine` 会把实例标记为不可用。终止事务后重新创建 engine。
 </Warning>

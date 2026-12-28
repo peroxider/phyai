@@ -259,6 +259,8 @@ receipt = result["receipt"]
 
 The shape of `actions` is `(4, action_chunk, raw_action_dim)`. Keep the original IDs and seed when reordering or splitting the batch. Replace the example version strings with your own. The receipt copies them into `declared_versions`. The local update counter `weight_version` starts at zero. The receipt also records the active device `profile` (its vendor and canonical architecture) next to the parallel mesh, and snapshots the actual runtime stack under `runtime_versions`. A `graph_bucket` of `None` indicates eager execution.
 
+Weight update receipts also carry `quantization_profile`, the digest of the active execution profile. Compare shard manifests only between engines with the same profile. Training still verifies the BF16 source weights and does not pass `expected_shard`; FP8 targets add their derived scales to the receipt layout and content checks.
+
 UniPC is the default solver. Set `precompute_unipc=True` in `Cosmos3PolicyArgs` to reuse solver coefficients and time embeddings. To encode pixels without decoding video, set `encode_video=True, decode_video=False`. For training replay, call `engine.rollout_step(replace(batch, flow_noise_level=0.5, guidance_scale=1.0))`. Its `forward_inputs` contain the joint endpoint and replay noise.
 
 ## Measure four-candidate condition reuse
