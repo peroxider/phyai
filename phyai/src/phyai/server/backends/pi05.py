@@ -12,6 +12,7 @@ import grpc
 import numpy as np
 import torch
 
+from phyai.device import get_device_backend
 from phyai.engine import Engine, EngineArgs, EngineUnavailableError
 from phyai.engine_config import EngineConfig
 from phyai.models.pi05.configuration_pi05 import PI05Config
@@ -136,8 +137,9 @@ class PI05Runtime:
         checkpoint_dir = engine_args.plugin_args.checkpoint_dir
         resolved_config = EngineConfig.from_env(base=engine_args.config)
         self.device = torch.device(resolved_config.device.target)
-        if self.device.type != "cuda":
-            raise ValueError("PI0.5 preprocessing requires a CUDA device")
+        if self.device.type not in {"cuda", "npu"}:
+            raise ValueError("PI0.5 preprocessing requires a CUDA or NPU device")
+        self.device_module = get_device_backend(self.device).module
         self.dtype = resolved_config.device.params_dtype
         self.image_names = tuple(image_names)
         self.image_shape = tuple(image_shape)
@@ -156,8 +158,10 @@ class PI05Runtime:
             raise ValueError(
                 f"action dimension exceeds PI0.5 maximum: {self.config.max_action_dim}"
             )
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is required for PI0.5 inference")
+        if not self.device_module.is_available():
+            raise RuntimeError(
+                f"{self.device.type.upper()} is required for PI0.5 inference"
+            )
         logger.info("Loading PI0.5 checkpoint")
         tokenizer = get_tokenizer(
             str(tokenizer_dir),
@@ -179,6 +183,7 @@ class PI05Runtime:
         self.engine = Engine(engine_args, deployment=deployment)
         try:
             self.engine.setup()
+            self._log_quantization_profile()
             self._warm_up()
         except BaseException:
             self.close()
@@ -189,6 +194,18 @@ class PI05Runtime:
     @property
     def healthy(self):
         return self._ready and self.engine is not None
+
+    def _log_quantization_profile(self) -> None:
+        try:
+            profile = self.engine.quantization_profile
+        except EngineUnavailableError:
+            logger.info("PI0.5 quantization profile is unavailable for this deployment")
+            return
+        logger.info(
+            "PI0.5 quantization profile digest=%s profile=%s",
+            profile.get("digest"),
+            json.dumps(profile, sort_keys=True),
+        )
 
     def _make_request(self, images, state, instructions):
         processed = self.processor.preprocess(
@@ -222,18 +239,18 @@ class PI05Runtime:
         request = self._make_request(images, state, ["warm up"])
         actions = self.engine.step(request)
         self.processor.postprocess(actions[..., : self.action_dim])
-        torch.cuda.synchronize(self.device)
+        self.device_module.synchronize(self.device)
 
     def infer(self, images, state, instructions, horizon):
         request = self._make_request(images, state, instructions)
-        torch.cuda.synchronize(self.device)
+        self.device_module.synchronize(self.device)
         start_ns = time.perf_counter_ns()
         try:
             actions = self.engine.step(request)
         except EngineUnavailableError:
             self._ready = False
             raise
-        torch.cuda.synchronize(self.device)
+        self.device_module.synchronize(self.device)
         inference_time_us = (time.perf_counter_ns() - start_ns) // 1000
 
         actions = self.processor.postprocess(actions[..., : self.action_dim])
@@ -290,11 +307,15 @@ class PI05RequestAdapter:
             )
         except EngineUnavailableError:
             context.abort(grpc.StatusCode.UNAVAILABLE, "PI0.5 runtime is unavailable")
-        except torch.cuda.OutOfMemoryError:
-            logger.exception("CUDA out of memory for request %s", request.request_id)
+        except torch.OutOfMemoryError:
+            logger.exception(
+                "%s out of memory for request %s",
+                self.runtime.device.type.upper(),
+                request.request_id,
+            )
             context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
-                "PI0.5 inference ran out of GPU memory",
+                "PI0.5 inference ran out of device memory",
             )
         except Exception:
             logger.exception(
