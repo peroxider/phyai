@@ -12,6 +12,7 @@ from functools import lru_cache
 import torch
 import torch.distributed as dist
 
+from phyai.kernel.quantization import installed_quantization_profile_digest
 from phyai.models.cosmos3.modeling_cosmos3 import cosmos3_weight_remap
 from phyai.weights import LoadReport, WeightLoadSession
 
@@ -73,6 +74,7 @@ class Cosmos3WeightReceipt:
     layout_sha256: str
     report: LoadReport
     manifest: Cosmos3ShardManifest | None = None
+    quantization_profile: str | None = None
 
     @property
     def loaded(self) -> list[str]:
@@ -178,15 +180,39 @@ def validate_update(
     )
 
 
+_FP8_DTYPES = tuple(
+    dtype
+    for name in ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz")
+    if (dtype := getattr(torch, name, None)) is not None
+)
+
+
+def _fp8_finite(tensor: torch.Tensor) -> torch.Tensor:
+    """Check FP8 finiteness without allocating an FP32 copy."""
+    if tensor.dtype is torch.float8_e4m3fn:
+        bits = tensor.contiguous().view(torch.uint8)
+        # E4M3FN has no infinity; exponent and mantissa all ones is NaN.
+        return ((bits & 0x7F) != 0x7F).all()
+    if tensor.dtype is torch.float8_e5m2:
+        bits = tensor.contiguous().view(torch.uint8)
+        # E5M2 has infinity at mantissa zero and NaN otherwise.
+        return ((bits & 0x7C) != 0x7C).all()
+    return torch.isfinite(tensor.to(torch.float32)).all()
+
+
 def _finite_checks(tensors: list[torch.Tensor], *, batch: bool) -> list[torch.Tensor]:
     """Batch small contiguous destinations without copying large projections."""
+    results = [_fp8_finite(t) for t in tensors if t.dtype in _FP8_DTYPES]
+    tensors = [t for t in tensors if t.dtype not in _FP8_DTYPES]
+    if not tensors:
+        return results
     if not batch:
-        return [torch.isfinite(t).all() for t in tensors]
+        results.extend(torch.isfinite(t).all() for t in tensors)
+        return results
 
     def check(group: list[torch.Tensor]) -> torch.Tensor:
         return torch.isfinite(group[0] if len(group) == 1 else torch.cat(group)).all()
 
-    results = []
     groups: dict[torch.dtype, list[torch.Tensor]] = {}
     sizes: dict[torch.dtype, int] = {}
     limit = 1 << 20
@@ -231,6 +257,18 @@ def verify_loaded_shard(
         keys.update(report.missing)
     loaded = set(report.loaded)
     parameters = {id(p): name for name, p in session.model.named_parameters()}
+    derived_by_param: dict[int, tuple[torch.nn.Parameter, ...]] = {}
+    for module in session.model.modules():
+        spec = getattr(module, "spec", None)
+        derived = getattr(spec, "derived_parameters", None)
+        if not callable(derived):
+            continue
+        derived_params = tuple(derived(module))
+        if not derived_params:
+            continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.nn.Parameter):
+            derived_by_param.setdefault(id(weight), derived_params)
     layout = []
     checks: dict[torch.device, list[torch.Tensor]] = {}
     destinations = {}
@@ -245,6 +283,30 @@ def verify_loaded_shard(
         if key in loaded and name not in destinations and param.is_floating_point():
             checks.setdefault(param.device, []).append(param)
         destinations[name] = param
+        # Online quantization derives extra parameters (for example FP8
+        # weight scales) that are not checkpoint keys. Include them in the
+        # layout, finite checks, and content digest so a manifest cannot mix
+        # execution profiles or leave stale scales unchecked.
+        for derived_param in derived_by_param.get(id(param), ()):
+            derived_name = parameters.get(id(derived_param))
+            if derived_name is None:
+                raise RuntimeError(
+                    f"Derived parameter for Cosmos3 weight {key!r} is not registered"
+                )
+            if derived_name in destinations:
+                continue
+            layout.append(
+                (
+                    f"{key}#derived",
+                    derived_name,
+                    None,
+                    tuple(derived_param.shape),
+                    str(derived_param.dtype),
+                )
+            )
+            if key in loaded and derived_param.is_floating_point():
+                checks.setdefault(derived_param.device, []).append(derived_param)
+            destinations[derived_name] = derived_param
     for device, tensors in checks.items():
         results = _finite_checks(tensors, batch=batch_finite_checks)
         if not torch.stack(results).all().item():
@@ -264,5 +326,11 @@ def verify_loaded_shard(
                 f"Cosmos3 shard mismatch for rank {rank}, version {version}"
             )
     return Cosmos3WeightReceipt(
-        version, rank, world_size, layout_sha256, report, manifest
+        version,
+        rank,
+        world_size,
+        layout_sha256,
+        report,
+        manifest,
+        installed_quantization_profile_digest(),
     )
