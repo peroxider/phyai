@@ -439,6 +439,8 @@ class Cosmos3PolicyProcessor(BaseModelProcessor):
         append_metadata: bool = True,
         prompt_format: str = "plain",
         view_point: str = "ego_view",
+        view_description: str | None = None,
+        idle_frame_text: str | None = None,
         cond_frame_indexes: tuple[int, ...] | None = None,
         action_stats_path: str | None = None,
         action_normalization: str = "minmax",
@@ -463,6 +465,8 @@ class Cosmos3PolicyProcessor(BaseModelProcessor):
         self.append_metadata = bool(append_metadata)
         self.prompt_format = prompt_format
         self.view_point = view_point
+        self.view_description = view_description
+        self.idle_frame_text = idle_frame_text
         self.cond_frame_indexes = (
             tuple(cond_frame_indexes) if cond_frame_indexes is not None else None
         )
@@ -865,6 +869,8 @@ class Cosmos3PolicyProcessor(BaseModelProcessor):
                 append_metadata=self.append_metadata,
                 prompt_format=self.prompt_format,
                 view_point=self.view_point,
+                view_description=self.view_description,
+                idle_frame_text=self.idle_frame_text,
                 # Duration in the caption uses the rollout length = chunk + 1
                 # (the target frame count), not the observation frame count.
                 fps=self.fps,

@@ -261,6 +261,35 @@ def _aspect_ratio_str(width: int, height: int) -> str:
     return f"{width // divisor},{height // divisor}"
 
 
+def _strip_legacy_concat_view_description(
+    prompt: str, view_description: str | None
+) -> str:
+    """Remove RLinf's old task-level concat framing before rebuilding the prompt.
+
+    RLinf's action codec appends the concat-view framing and view sentence to the
+    task text for the native SFT recipe. The released LeRobot policy stores those
+    sentences in ``cinematography.framing`` and keeps the action description to
+    the task alone. When an official view description is configured, remove the
+    legacy suffix so the action description is not duplicated.
+    """
+    if view_description is None:
+        return prompt
+    suffix = " ".join(
+        text
+        for text in (
+            DEFAULT_VIEWPOINT_TEMPLATES.get("concat_view"),
+            view_description.strip(),
+        )
+        if text
+    )
+    if not suffix:
+        return prompt
+    desc = prompt.strip()
+    if desc.endswith(suffix):
+        desc = desc[: -len(suffix)].rstrip()
+    return desc
+
+
 def cosmos3_action_json_caption(
     prompt: str,
     *,
@@ -269,9 +298,17 @@ def cosmos3_action_json_caption(
     fps: float,
     height: int,
     width: int,
+    view_description: str | None = None,
+    idle_frame_text: str | None = None,
 ) -> str:
-    """Build the structured JSON action caption for the single-observation case
-    (no idle-frame metadata).
+    """Build the structured JSON action caption for the action policy.
+
+    The default form is the single-observation LIBERO caption without idle-frame
+    metadata. Some policies, including the released LeRobot Cosmos3 LIBERO
+    checkpoint, train with the native multi-view framing and an explicit
+    ``idle_frame`` action entry. Pass ``view_description`` to prepend the
+    concat-view framing sentence and ``idle_frame_text`` to include the entry
+    while keeping the default behavior unchanged.
 
     ``height``/``width`` are the **padded** target dims reported in ``resolution``;
     ``num_frames`` is the observation/rollout pixel-frame count
@@ -281,14 +318,30 @@ def cosmos3_action_json_caption(
     duration = int(dur) if (dur >= 0 and math.isfinite(dur)) else 0
     end = round(dur) if (dur >= 0 and math.isfinite(dur)) else 0
     minutes, seconds = divmod(end, 60)
-    desc = prompt.strip()
+    desc = _strip_legacy_concat_view_description(prompt, view_description)
     if not desc.endswith((".", "!", "?")):
         desc = f"{desc}."
     out: dict[str, Any] = {}
-    framing = DEFAULT_VIEWPOINT_TEMPLATES.get(view_point)
+    if view_description is not None:
+        framing = " ".join(
+            text
+            for text in (
+                DEFAULT_VIEWPOINT_TEMPLATES.get("concat_view"),
+                view_description.strip(),
+            )
+            if text
+        )
+    else:
+        framing = DEFAULT_VIEWPOINT_TEMPLATES.get(view_point)
     if framing:
         out["cinematography"] = {"framing": framing}
-    out["actions"] = [{"time": f"0:00-{minutes}:{seconds:02d}", "description": desc}]
+    action: dict[str, Any] = {
+        "time": f"0:00-{minutes}:{seconds:02d}",
+        "description": desc,
+    }
+    if idle_frame_text is not None:
+        action["idle_frame"] = idle_frame_text
+    out["actions"] = [action]
     out["duration"] = f"{duration}s"
     out["fps"] = float(fps)
     out["resolution"] = {"H": int(height), "W": int(width)}
@@ -558,6 +611,8 @@ class Cosmos3TextTokenizeStep(ProcessorStep):
         view_point: str = "ego_view",
         fps: float = 24.0,
         num_frames: int = 17,
+        view_description: str | None = None,
+        idle_frame_text: str | None = None,
     ) -> None:
         from phyai_utils_tools.models.cosmos3.processor_cosmos3 import Cosmos3Processor
 
@@ -568,6 +623,8 @@ class Cosmos3TextTokenizeStep(ProcessorStep):
         self._view_point = view_point
         self._fps = float(fps)
         self._num_frames = int(num_frames)
+        self._view_description = view_description
+        self._idle_frame_text = idle_frame_text
 
     def _json_caption(self, prompt: str, transition: Transition) -> str:
         """Structured JSON caption from the padded target dims + fps/view_point."""
@@ -580,6 +637,8 @@ class Cosmos3TextTokenizeStep(ProcessorStep):
             fps=self._fps,
             height=height,
             width=width,
+            view_description=self._view_description,
+            idle_frame_text=self._idle_frame_text,
         )
 
     def _augment(self, prompt: str, transition: Transition) -> str:
@@ -635,6 +694,8 @@ class Cosmos3TextTokenizeStep(ProcessorStep):
             "view_point": self._view_point,
             "fps": self._fps,
             "num_frames": self._num_frames,
+            "view_description": self._view_description,
+            "idle_frame_text": self._idle_frame_text,
         }
 
 
